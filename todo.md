@@ -1,7 +1,7 @@
 # ChatVault — todo
 
-Status: **v3.0.0 + Phase 2 shipped** — web app live, userscript built, Hermes skill available, public repo.
-Tests: 25/25 passing (`npm test`). Live: https://chatvault.nyan-anonymous-d45.workers.dev
+Status: **v3.1.0 + Phase 2 shipped** — web app live, userscript built, Hermes skill available, public repo.
+Tests: 36/36 passing (`npm test`). Live: https://chatvault.nyan-anonymous-d45.workers.dev
 
 ## Done
 
@@ -14,6 +14,13 @@ Tests: 25/25 passing (`npm test`). Live: https://chatvault.nyan-anonymous-d45.wo
 - [x] `BEAUTIFY` button in the userscript; `beautify` CLI subcommand; `/api/beautify` Worker endpoint
 - [x] Regression tests for code-fence protection, TOC isolation, metadata placement, report extraction
 - [x] 25 automated tests, live UI verified in a real browser
+- [x] SHIPPED 2026-11-29 (commit `4cc741b`, Worker redeployed): blockquote protection
+      (multi-line `>` runs masked like code, metadata quote lines stay live), fence
+      language auto-detection (`detectLanguage` + `labelFences`, no network),
+      conservative HTML→Markdown pass when input is detected as HTML,
+      nested-list indentation repair in `normalizeLists`, and dedicated
+      "Implemented / working" + "Rejected approaches" sections in the Intelligence
+      Report. 36/36 tests, userscript regenerated, deployed to the live Worker.
 
 - [x] Structured ChatGPT backend extraction (the path that produced the first successful 12-message export)
 - [x] DOM fallback with platform adapters: Claude, Gemini, Grok, DeepSeek, Perplexity, Copilot + generic
@@ -38,11 +45,11 @@ Tests: 25/25 passing (`npm test`). Live: https://chatvault.nyan-anonymous-d45.wo
 - [ ] Make PDF export Unicode-complete by embedding a small TTF subset (current writer transliterates non-WinAnsi characters).
 - [ ] Add a batch mode: multiple share URLs → one ZIP with a folder per conversation.
 - [ ] Add conversation search/filter in the web preview (role chips, keyword highlight, message range selection).
-- [ ] HTML-input beautifier: `detectInputType` recognizes HTML, but the normalizer currently treats it as text. Add a conservative HTML→Markdown pass before normalization.
-- [ ] Protect quoted text (`>` blocks) explicitly, alongside code fences and inline code.
-- [ ] Language detection for unlabeled code fences (heuristic by keywords, no network).
-- [ ] Nested-list indentation repair beyond the current marker normalization.
-- [ ] Intelligence Report: dedicated “Implemented” and “Rejected approaches” sections (currently folded into Decisions).
+- [x] ~~HTML-input beautifier~~ — shipped 2026-11-29 (conservative `htmlToMarkdown` pass, auto when input is HTML).
+- [x] ~~Protect quoted text (`>` blocks)~~ — shipped 2026-11-29 (metadata quote lines deliberately stay live).
+- [x] ~~Language detection for unlabeled code fences~~ — shipped 2026-11-29 (`detectLanguage`/`labelFences`).
+- [x] ~~Nested-list indentation repair~~ — shipped 2026-11-29 (indent-stack snap in `normalizeLists`).
+- [x] ~~Intelligence Report: dedicated “Implemented” and “Rejected approaches” sections~~ — shipped 2026-11-29.
 - [ ] Intelligence Report: detect architecture/topic clusters across 200-message exports, not just per-line keywords.
 - [ ] Before/after diff highlighting in the web preview (line-level additions/removals).
 - [ ] Embed TOC anchors as clickable links in the generated PDF.
