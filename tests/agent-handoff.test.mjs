@@ -99,3 +99,32 @@ test('markdown conversation transcripts retain speaker roles during handoff extr
   assert.match(brief, /We could add a bowl later/);
   assert.doesNotMatch(brief.split('## User feature ideas')[1].split('## Assistant proposals')[0], /We could add a bowl/);
 });
+
+
+test('fenced code is excluded from user intent classification', () => {
+  const fence = String.fromCharCode(96).repeat(3);
+  const conversationWithCode = {
+    title: 'Review a snippet',
+    messages: [{
+      role: 'user',
+      content: [{
+        type: 'text',
+        text: [
+          'Please inspect this example:',
+          '',
+          fence + 'js',
+          '// would be cool to build a new app and add a feature',
+          fence,
+          '',
+          'I only want a review of the existing approach.'
+        ].join('\n')
+      }]
+    }]
+  };
+  const brief = buildAgentHandoff(conversationWithCode);
+  const ideas = brief.split('## User feature ideas')[1].split('## Assistant proposals')[0];
+  const actions = brief.split('## User action requests')[1].split('## Relevant files')[0];
+  assert.match(actions, /Please inspect this example/);
+  assert.doesNotMatch(ideas, /build a new app/);
+  assert.doesNotMatch(actions, /build a new app/);
+});
