@@ -45,3 +45,57 @@ test('string-only input remains supported without fabricating a latest request',
   assert.match(brief, /No user request was available/);
   assert.match(brief, /Old handoff/);
 });
+
+
+const skateConversation = {
+  title: 'Fix Skateboard Physics',
+  source: 'https://chatgpt.com/c/skate-example',
+  exportedAt: '2026-11-28T18:07:07.434Z',
+  metadata: { platform: 'chatgpt', extractionMethod: 'structured' },
+  messages: [
+    { role: 'user', content: [{ type: 'text', text: "cant seem to get air properly , shits weird." }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'I would focus on proper ramp launches and better airtime.' }] },
+    { role: 'user', content: [{ type: 'text', text: "How else can we improve the game? The design of the park itself is quite poor, quarter pipes could be bigger, theres no half pipes. The only quarter pipe has a rail infront of it. The player looks like a cylindrical object. Would be cool if we could do double kickflips, double heelflips and varial flips. Not sure if we can even do a 180 ollie. It'd be cool if the environment had cars driving around and felt like a college campus." }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'We could add a bowl, a mini ramp and moving cars. This is probably my favourite idea.' }] }
+  ]
+};
+
+test('handoff title follows the latest task instead of a stale conversation title', () => {
+  const brief = buildAgentHandoff(skateConversation);
+  assert.match(brief.split('\n')[0], /The design of the park itself is quite poor/);
+  assert.match(brief, /Conversation title:\*\* Fix Skateboard Physics/);
+});
+
+test('user feature ideas are attributed to the user, never to assistant proposals', () => {
+  const brief = buildAgentHandoff(skateConversation);
+  const ideas = brief.split('## User feature ideas')[1].split('## Assistant proposals')[0];
+  const proposals = brief.split('## Assistant proposals')[1].split('## Progress statements')[0];
+  assert.match(ideas, /quarter pipes could be bigger/);
+  assert.match(ideas, /double kickflips/);
+  assert.match(ideas, /college campus/);
+  assert.doesNotMatch(proposals, /quarter pipes could be bigger/);
+  assert.match(proposals, /We could add a bowl/);
+  assert.doesNotMatch(proposals, /double kickflips/);
+});
+
+test('natural-language user requests are captured without requiring imperative line starts', () => {
+  const brief = buildAgentHandoff(skateConversation);
+  const actions = brief.split('## User action requests')[1].split('## Relevant files')[0];
+  assert.match(actions, /How else can we improve the game/);
+});
+
+test('markdown conversation transcripts retain speaker roles during handoff extraction', () => {
+  const markdown = [
+    '# Stale conversation title',
+    '## 1. You',
+    'Please redesign the skatepark and add a proper halfpipe.',
+    '## 2. Assistant',
+    'We could add a bowl later.',
+    ''
+  ].join('\n');
+  const brief = buildAgentHandoff(markdown);
+  assert.match(brief, /Redesign the skatepark and add a proper halfpipe/);
+  assert.match(brief, /Assistant proposals/);
+  assert.match(brief, /We could add a bowl later/);
+  assert.doesNotMatch(brief.split('## User feature ideas')[1].split('## Assistant proposals')[0], /We could add a bowl/);
+});
