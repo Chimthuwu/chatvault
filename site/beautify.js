@@ -382,7 +382,7 @@ function looksLikeTerminalUi(value) {
 
 function isHandoffNoiseLine(line) {
   if (/^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer|math)\b/i.test(line)) return true;
-  if (/^(?:Volley OS\s*[›>]|Paused\b|Next:|[●○◉◌┃│┌└╭╰─━]{2,})/u.test(line)) return true;
+  if (/^(?:Volley OS\s*[›>]|Paused\b|Next:|Milestone\s+\d+\s+of\s+\d+|[●○◉◌┃│┌└╭╰─━]{2,})/u.test(line)) return true;
   if (/^[│┃]/u.test(line) || /[─━]{8,}/u.test(line)) return true;
   if (line.length > 180 && /(?:\s{3,}|[─━│┃●○])/u.test(line)) return true;
   return false;
