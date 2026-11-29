@@ -2,7 +2,7 @@
 // ChatGPT uses its structured backend response (the path that produced the first successful export).
 // Every other platform uses layered DOM selectors with a generic heuristic fallback.
 // ESM for the web app; the userscript build strips imports/exports and inlines this file.
-import { normalizeMessages, toConversation, messageToText } from './core.js';
+import { normalizeMessages, toConversation, messageToText, cleanChatMarkup, separateInternalChatMessages } from './core.js';
 
 export const DOM_PLATFORMS = [
   {
@@ -233,7 +233,8 @@ export function normalizeChatMessages(rawMessages) {
     const role = message.author?.role || message.role;
     if (!['user', 'assistant', 'tool', 'system'].includes(role)) continue;
     if (message.metadata?.is_visually_hidden_from_conversation) continue;
-    const content = getMessageText(message).trim();
+    const text = getMessageText(message).trim();
+    const content = role === 'assistant' && message.author ? cleanChatMarkup(text) : text;
     if (!content) continue;
     const id = message.id || `${role}:${content.slice(0, 100)}`;
     if (seen.has(id)) continue;
@@ -242,7 +243,8 @@ export function normalizeChatMessages(rawMessages) {
     result.push({
       id, role,
       content: [{ type: 'text', text: content }],
-      timestamp: timestamp ? new Date(Number(timestamp) * 1000).toISOString() : null
+      timestamp: timestamp ? new Date(Number(timestamp) * 1000).toISOString() : null,
+      ...(content !== text ? { metadata: { originalText: text } } : {})
     });
   }
   return result;
@@ -254,6 +256,7 @@ export async function collectCurrentConversation() {
   let conversation = null;
   let method = 'Rendered page DOM';
   const warnings = [];
+  let internalMessages = [];
 
   if (platform.id === 'chatgpt') {
     const route = getChatRoute();
@@ -261,8 +264,13 @@ export async function collectCurrentConversation() {
       try {
         const data = await fetchChatBackend(route);
         conversation = findConversationObject(data);
-        messages = normalizeChatMessages(getRawMessages(conversation));
-        if (messages.length) method = 'ChatGPT backend data';
+        const split = separateInternalChatMessages(getRawMessages(conversation));
+        messages = normalizeChatMessages(split.visible);
+        if (messages.length) {
+          method = 'ChatGPT backend data';
+          internalMessages = split.internal;
+          warnings.push(...split.warnings);
+        }
       } catch (error) {
         warnings.push(`ChatGPT backend extraction failed (${error.message}); used page DOM fallback.`);
         console.warn('[ChatVault] backend extraction failed:', error);
@@ -290,6 +298,7 @@ export async function collectCurrentConversation() {
     messages,
     platform: platform.id,
     method,
-    warnings
+    warnings,
+    internalMessages
   });
 }

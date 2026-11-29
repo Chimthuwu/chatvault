@@ -506,6 +506,7 @@ $('archive-list').addEventListener('click', event => {
     title: root.conversation.title || 'Conversation chain',
     source: 'ChatVault local conversation chain',
     messages,
+    internalMessages: ordered.flatMap(entry => entry.conversation.internalMessages || []),
     platform: root.conversation.metadata?.platform || 'chatgpt',
     method: 'Conversation chain archive',
     warnings: ordered.some(entry => entry.continuation && !byId.has(String(entry.continuation.parentId)))

@@ -4,7 +4,7 @@
 // ==UserScript==
 // @name         ChatVault — Export any LLM chat (MD / PDF / ZIP)
 // @namespace    https://github.com/Chimthuwu/chatvault
-// @version      3.6.4
+// @version      3.6.5
 // @updateURL    https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
 // @downloadURL  https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
 // @description  Vertical ChatVault sidebar with agent handoff, ChatGPT archive and beautify, exports, and automatic continuation retrieval.
@@ -147,10 +147,90 @@ function normalizeMessages(raw) {
   return out;
 }
 
-function toConversation({ id = 'conversation', title = 'Conversation', source = '', messages = [], platform = 'generic', method = 'import', warnings = [] }) {
+// ---- ChatGPT internal content ----
+// Applies only to raw ChatGPT records (they carry author.role). Plain {role, content} imports are untouched.
+
+// Citation tokens (private-use characters), citation/memory components, and badge tags.
+// The first alternative matches inline code so that it can be returned unchanged.
+const CHAT_MARKUP_RE = /(`+)[^`]*\1|[ \t]*(?:cite|filecite|memcite)[^]*|[ \t]*<(?:Cite|MemoryCite)\b[^<>]*\/>|<badge\b[^<>]*>([^<]*)<\/badge>/g;
+
+function cleanChatMarkup(text) {
+  let fence = null;
+  return String(text ?? '').split('\n').map(line => {
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+      return line;
+    }
+    if (marker) { fence = marker[1]; return line; }
+    return line.replace(CHAT_MARKUP_RE, (match, tick, badgeText) => (tick ? match : badgeText || ''));
+  }).join('\n').trim();
+}
+
+function isInternalChatMessage(message) {
+  const role = message?.author?.role;
+  if (role === 'system') return true;
+  // Images made by tools are part of the visible conversation.
+  if (role === 'tool') {
+    const parts = message.content?.parts;
+    return !(Array.isArray(parts) && parts.some(p => p && typeof p === 'object' && (p.asset_pointer || p.image_url)));
+  }
+  // An assistant message addressed to anything but the reader is a tool call.
+  // Canvas (canmore.*) calls are kept: they hold documents the user can see.
+  const recipient = message?.recipient;
+  return role === 'assistant' && !!recipient && recipient !== 'all' && !String(recipient).startsWith('canmore.');
+}
+
+function rawText(message) {
+  const content = message.content;
+  if (typeof content === 'string') return content;
+  if (typeof content?.text === 'string') return content.text;
+  const parts = content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts.map(p => typeof p === 'string' ? p : p?.text || '').filter(Boolean).join('\n\n');
+}
+
+// Clean the markup in a raw ChatGPT assistant record, keeping the original text in its metadata.
+function cleanRawChatMessage(message) {
+  const parts = message?.content?.parts;
+  if (message?.author?.role !== 'assistant' || !Array.isArray(parts)) return message;
+  const cleaned = parts.map(p => typeof p === 'string' ? cleanChatMarkup(p) : p);
+  if (cleaned.every((p, i) => p === parts[i] || p === String(parts[i]).trim())) return message;
+  return { ...message, content: cleaned, metadata: { ...message.metadata, originalText: rawText(message) } };
+}
+
+// Split raw ChatGPT records into the readable conversation and the internal record.
+function separateInternalChatMessages(rawMessages) {
+  const visible = [];
+  const internal = [];
+  let endsWithoutReply = false;
+  for (const message of rawMessages || []) {
+    // Messages ChatGPT itself marks as hidden are never exported, not even in the record.
+    if (!message || message.metadata?.is_visually_hidden_from_conversation) continue;
+    if (isInternalChatMessage(message)) {
+      const text = rawText(message);
+      if (!text.trim()) continue;
+      internal.push({
+        id: message.id, role: message.author.role, recipient: message.recipient,
+        timestamp: message.create_time || null, text
+      });
+      if (message.author.role !== 'system') endsWithoutReply = true;
+      continue;
+    }
+    endsWithoutReply = false;
+    visible.push(message);
+  }
+  const warnings = [];
+  if (internal.length) warnings.push(`ChatGPT tool/system messages left out of readable exports: ${internal.length}. The JSON export keeps them under "internalMessages".`);
+  if (endsWithoutReply) warnings.push('The conversation ends on tool activity with no final reply. It may still have been running when exported.');
+  return { visible, internal, warnings };
+}
+
+function toConversation({ id = 'conversation', title = 'Conversation', source = '', messages = [], platform = 'generic', method = 'import', warnings = [], internalMessages = [] }) {
   const normalized = normalizeMessages(messages);
   return {
     id, title, source, exportedAt: new Date().toISOString(), messages: normalized,
+    ...(internalMessages.length ? { internalMessages } : {}),
     metadata: {
       platform,
       extractionMethod: method,
@@ -325,9 +405,15 @@ function parseImport(text, source = 'local import') {
     }
   }
   if (!messages) throw new Error('No messages found in that JSON. Try a ChatGPT/Claude/Gemini/Grok/DeepSeek export, or a plain array of {role, content} objects.');
+  // A ChatGPT "mapping" export carries tool traffic and UI markup alongside the conversation.
+  const split = data.mapping ? separateInternalChatMessages(messages) : null;
+  if (split) messages = split.visible.map(cleanRawChatMessage);
   const normalized = normalizeMessages(messages);
   if (!normalized.length) throw new Error('Messages were found but none had a recognized role (user/assistant).');
-  return toConversation({ title, source, messages: normalized, platform: 'import', method: 'JSON import' });
+  return toConversation({
+    title, source, messages: normalized, platform: 'import', method: 'JSON import',
+    warnings: split?.warnings, internalMessages: split?.internal
+  });
 }
 
 function validateConversation(value) {
@@ -1441,7 +1527,8 @@ function normalizeChatMessages(rawMessages) {
     const role = message.author?.role || message.role;
     if (!['user', 'assistant', 'tool', 'system'].includes(role)) continue;
     if (message.metadata?.is_visually_hidden_from_conversation) continue;
-    const content = getMessageText(message).trim();
+    const text = getMessageText(message).trim();
+    const content = role === 'assistant' && message.author ? cleanChatMarkup(text) : text;
     if (!content) continue;
     const id = message.id || `${role}:${content.slice(0, 100)}`;
     if (seen.has(id)) continue;
@@ -1450,7 +1537,8 @@ function normalizeChatMessages(rawMessages) {
     result.push({
       id, role,
       content: [{ type: 'text', text: content }],
-      timestamp: timestamp ? new Date(Number(timestamp) * 1000).toISOString() : null
+      timestamp: timestamp ? new Date(Number(timestamp) * 1000).toISOString() : null,
+      ...(content !== text ? { metadata: { originalText: text } } : {})
     });
   }
   return result;
@@ -1462,6 +1550,7 @@ async function collectCurrentConversation() {
   let conversation = null;
   let method = 'Rendered page DOM';
   const warnings = [];
+  let internalMessages = [];
 
   if (platform.id === 'chatgpt') {
     const route = getChatRoute();
@@ -1469,8 +1558,13 @@ async function collectCurrentConversation() {
       try {
         const data = await fetchChatBackend(route);
         conversation = findConversationObject(data);
-        messages = normalizeChatMessages(getRawMessages(conversation));
-        if (messages.length) method = 'ChatGPT backend data';
+        const split = separateInternalChatMessages(getRawMessages(conversation));
+        messages = normalizeChatMessages(split.visible);
+        if (messages.length) {
+          method = 'ChatGPT backend data';
+          internalMessages = split.internal;
+          warnings.push(...split.warnings);
+        }
       } catch (error) {
         warnings.push(`ChatGPT backend extraction failed (${error.message}); used page DOM fallback.`);
         console.warn('[ChatVault] backend extraction failed:', error);
@@ -1498,7 +1592,8 @@ async function collectCurrentConversation() {
     messages,
     platform: platform.id,
     method,
-    warnings
+    warnings,
+    internalMessages
   });
 }
 

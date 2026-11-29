@@ -1,7 +1,7 @@
 // Best-effort server-side extraction of public share pages.
 // Modern ChatGPT pages carry data in React Flight / RSC streams; older ones use __NEXT_DATA__.
 // Unknown formats throw a descriptive error — we never return a half-conversation as success.
-import { normalizeMessages, toConversation } from '../../site/core.js';
+import { normalizeMessages, toConversation, separateInternalChatMessages, cleanRawChatMessage } from '../../site/core.js';
 
 const MAX_HTML = 8 * 1024 * 1024;
 const MAX_CANDIDATES = 4000;
@@ -119,6 +119,7 @@ export function extractConversation(html, source, platformLabel = 'chatgpt') {
   const candidates = collectCandidates(html);
   let raw = [];
   let normalized = [];
+  let split = null;
   for (const candidate of candidates) {
     if (looksLikeMapping(candidate)) raw = mappingToRaw(candidate);
     else if (looksLikeMessages(candidate)) raw = candidate;
@@ -126,7 +127,8 @@ export function extractConversation(html, source, platformLabel = 'chatgpt') {
       const found = deepFind(candidate, v => looksLikeMapping(v) || looksLikeMessages(v));
       if (found) raw = looksLikeMapping(found) ? mappingToRaw(found) : found;
     }
-    normalized = normalizeMessages(raw);
+    split = separateInternalChatMessages(raw);
+    normalized = normalizeMessages(split.visible.map(cleanRawChatMessage));
     if (normalized.length) break;
   }
   const messages = normalized;
@@ -140,6 +142,10 @@ export function extractConversation(html, source, platformLabel = 'chatgpt') {
   return toConversation({
     id, title, source, messages, platform: platformLabel,
     method: `server:${format}`,
-    warnings: messages.length < raw.length ? ['Some payload records could not be normalized and were skipped.'] : []
+    warnings: [
+      ...split.warnings,
+      ...(messages.length < split.visible.length ? ['Some payload records could not be normalized and were skipped.'] : [])
+    ],
+    internalMessages: split.internal
   });
 }

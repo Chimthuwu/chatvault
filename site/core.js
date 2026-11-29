@@ -115,10 +115,90 @@ export function normalizeMessages(raw) {
   return out;
 }
 
-export function toConversation({ id = 'conversation', title = 'Conversation', source = '', messages = [], platform = 'generic', method = 'import', warnings = [] }) {
+// ---- ChatGPT internal content ----
+// Applies only to raw ChatGPT records (they carry author.role). Plain {role, content} imports are untouched.
+
+// Citation tokens (private-use characters), citation/memory components, and badge tags.
+// The first alternative matches inline code so that it can be returned unchanged.
+const CHAT_MARKUP_RE = /(`+)[^`]*\1|[ \t]*(?:cite|filecite|memcite)[^]*|[ \t]*<(?:Cite|MemoryCite)\b[^<>]*\/>|<badge\b[^<>]*>([^<]*)<\/badge>/g;
+
+export function cleanChatMarkup(text) {
+  let fence = null;
+  return String(text ?? '').split('\n').map(line => {
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+      return line;
+    }
+    if (marker) { fence = marker[1]; return line; }
+    return line.replace(CHAT_MARKUP_RE, (match, tick, badgeText) => (tick ? match : badgeText || ''));
+  }).join('\n').trim();
+}
+
+export function isInternalChatMessage(message) {
+  const role = message?.author?.role;
+  if (role === 'system') return true;
+  // Images made by tools are part of the visible conversation.
+  if (role === 'tool') {
+    const parts = message.content?.parts;
+    return !(Array.isArray(parts) && parts.some(p => p && typeof p === 'object' && (p.asset_pointer || p.image_url)));
+  }
+  // An assistant message addressed to anything but the reader is a tool call.
+  // Canvas (canmore.*) calls are kept: they hold documents the user can see.
+  const recipient = message?.recipient;
+  return role === 'assistant' && !!recipient && recipient !== 'all' && !String(recipient).startsWith('canmore.');
+}
+
+function rawText(message) {
+  const content = message.content;
+  if (typeof content === 'string') return content;
+  if (typeof content?.text === 'string') return content.text;
+  const parts = content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts.map(p => typeof p === 'string' ? p : p?.text || '').filter(Boolean).join('\n\n');
+}
+
+// Clean the markup in a raw ChatGPT assistant record, keeping the original text in its metadata.
+export function cleanRawChatMessage(message) {
+  const parts = message?.content?.parts;
+  if (message?.author?.role !== 'assistant' || !Array.isArray(parts)) return message;
+  const cleaned = parts.map(p => typeof p === 'string' ? cleanChatMarkup(p) : p);
+  if (cleaned.every((p, i) => p === parts[i] || p === String(parts[i]).trim())) return message;
+  return { ...message, content: cleaned, metadata: { ...message.metadata, originalText: rawText(message) } };
+}
+
+// Split raw ChatGPT records into the readable conversation and the internal record.
+export function separateInternalChatMessages(rawMessages) {
+  const visible = [];
+  const internal = [];
+  let endsWithoutReply = false;
+  for (const message of rawMessages || []) {
+    // Messages ChatGPT itself marks as hidden are never exported, not even in the record.
+    if (!message || message.metadata?.is_visually_hidden_from_conversation) continue;
+    if (isInternalChatMessage(message)) {
+      const text = rawText(message);
+      if (!text.trim()) continue;
+      internal.push({
+        id: message.id, role: message.author.role, recipient: message.recipient,
+        timestamp: message.create_time || null, text
+      });
+      if (message.author.role !== 'system') endsWithoutReply = true;
+      continue;
+    }
+    endsWithoutReply = false;
+    visible.push(message);
+  }
+  const warnings = [];
+  if (internal.length) warnings.push(`ChatGPT tool/system messages left out of readable exports: ${internal.length}. The JSON export keeps them under "internalMessages".`);
+  if (endsWithoutReply) warnings.push('The conversation ends on tool activity with no final reply. It may still have been running when exported.');
+  return { visible, internal, warnings };
+}
+
+export function toConversation({ id = 'conversation', title = 'Conversation', source = '', messages = [], platform = 'generic', method = 'import', warnings = [], internalMessages = [] }) {
   const normalized = normalizeMessages(messages);
   return {
     id, title, source, exportedAt: new Date().toISOString(), messages: normalized,
+    ...(internalMessages.length ? { internalMessages } : {}),
     metadata: {
       platform,
       extractionMethod: method,
@@ -293,9 +373,15 @@ export function parseImport(text, source = 'local import') {
     }
   }
   if (!messages) throw new Error('No messages found in that JSON. Try a ChatGPT/Claude/Gemini/Grok/DeepSeek export, or a plain array of {role, content} objects.');
+  // A ChatGPT "mapping" export carries tool traffic and UI markup alongside the conversation.
+  const split = data.mapping ? separateInternalChatMessages(messages) : null;
+  if (split) messages = split.visible.map(cleanRawChatMessage);
   const normalized = normalizeMessages(messages);
   if (!normalized.length) throw new Error('Messages were found but none had a recognized role (user/assistant).');
-  return toConversation({ title, source, messages: normalized, platform: 'import', method: 'JSON import' });
+  return toConversation({
+    title, source, messages: normalized, platform: 'import', method: 'JSON import',
+    warnings: split?.warnings, internalMessages: split?.internal
+  });
 }
 
 export function validateConversation(value) {
