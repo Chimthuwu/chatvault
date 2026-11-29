@@ -429,8 +429,8 @@ export function buildAgentHandoff(input, titleHint = '') {
   const title = titleHint || deriveHandoffTitle(latestRequest, fallbackTitle);
   const buckets = { decisions: [], constraints: [], ideas: [], proposals: [], progress: [], open: [], actions: [] };
   const seen = new Set();
-  const add = (bucket, line, number, role) => {
-    const value = handoffExcerpt(line);
+  const add = (bucket, line, number, role, limit = 420) => {
+    const value = handoffExcerpt(line, limit);
     const key = bucket + ':' + value.toLowerCase();
     if (value.length < 8 || seen.has(key)) return;
     seen.add(key);
@@ -453,8 +453,8 @@ export function buildAgentHandoff(input, titleHint = '') {
       if (QUESTION_RE.test(line) || /\b(waiting for|depends on|if we|unless)\b/i.test(line)) add('open', line, entry.index, role);
     }
     if (role === 'user') {
-      if (USER_IDEA_RE.test(body)) add('ideas', body, entry.index, role);
-      if (USER_ACTION_RE.test(body)) add('actions', body, entry.index, role);
+      if (USER_IDEA_RE.test(body)) add('ideas', body, entry.index, role, 1400);
+      if (USER_ACTION_RE.test(body)) add('actions', body, entry.index, role, 1400);
     }
   }
 
