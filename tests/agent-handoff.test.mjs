@@ -128,3 +128,55 @@ test('fenced code is excluded from user intent classification', () => {
   assert.doesNotMatch(ideas, /build a new app/);
   assert.doesNotMatch(actions, /build a new app/);
 });
+
+
+test('terminal screenshots do not replace the user task with text displayed inside the terminal', () => {
+  const conversationWithTerminal = {
+    title: 'Improve Terminal UX',
+    source: 'https://chatgpt.com/c/terminal-example',
+    exportedAt: '2026-11-29T07:41:06.197Z',
+    metadata: { platform: 'chatgpt', extractionMethod: 'structured' },
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: [
+        'my terminal UX could be improved: Volley OS › Pocket Heist › Make a top down isometric Pokemon Red Blue Yellow gameboy style aesthetic Grand Theft Auto game. Paused ○ ○ ○ ○ ○ Milestone 1 of 5 · Thin slice: walk the block, reach the getaway',
+        '────────────────────────────────────────────────────────────────────────────────────────',
+        '│ 4-shade GameBoy green palette with original pixel art. Milestone 1 delivers a thin playable',
+        '│ slice: title, walking a hero through an isometric city block, reaching a getaway marker,',
+        '● Reviewer 05:07 PM',
+        '│ The first milestone is a suitable thin slice, but two checks can fail with a correct implementation.',
+        '● Writer 05:08 PM',
+        '│ Revised plan: Volley OS will build Pocket Heist.',
+      ].join('\\n') }] },
+      { role: 'assistant', content: [{ type: 'text', text: [
+        '<box border radius="lg" gap={3}>',
+        '**VOLLEY OS**',
+        '<badge color="success">RUNNING</badge>',
+        'I would introduce a consistent visual language.',
+        '<box background="surface-secondary">',
+        '<badge color="warning">PAUSED</badge>',
+        '</box>',
+      ].join('\\n') }] },
+      { role: 'user', content: [{ type: 'text', text: 'https://github.com/Chimthuwu/434t34t34t354' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'The repository appears empty. Please send the source file.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'https://github.com/Chimthuwu/434t34t34t354/blob/main/235534354345345y.txt' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Looking at tui/views.js and tui/app.js, you have a persistent breadcrumb and a live activity feed. <badge color="success">DONE</badge>' }] }
+    ]
+  };
+  const brief = buildAgentHandoff(conversationWithTerminal);
+  const readFirst = brief.split('## Read this first')[1].split('## Objective')[0];
+  const objective = brief.split('## Objective & original context')[1].split('## Conversation metadata')[0];
+  const ideas = brief.split('## User feature ideas')[1].split('## Assistant proposals')[0];
+  const proposals = brief.split('## Assistant proposals')[1].split('## Progress statements')[0];
+  const progress = brief.split('## Progress statements')[1].split('## Open questions')[0];
+  const actions = brief.split('## User action requests')[1].split('## Relevant files')[0];
+
+  assert.match(brief.split('\\n')[0], /Improve Terminal UX|My terminal UX could be improved/i);
+  assert.match(readFirst, /my terminal UX could be improved/i);
+  assert.match(objective, /my terminal UX could be improved/i);
+  assert.doesNotMatch(objective, /Pocket Heist|GameBoy green palette|Reviewer 05:07/);
+  assert.doesNotMatch(ideas, /top down isometric|Pocket Heist|GameBoy green palette/);
+  assert.doesNotMatch(proposals, /my terminal UX could be improved/);
+  assert.doesNotMatch(progress, /<badge|RUNNING|PAUSED|Milestone 1 of 5/);
+  assert.match(actions, /my terminal UX could be improved/i);
+  assert.match(brief, /434t34t34t354/);
+});
