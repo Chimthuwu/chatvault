@@ -442,19 +442,27 @@ export function buildAgentHandoff(input, titleHint = '') {
     if (role !== 'user' && role !== 'assistant') continue;
     const body = messageToText(entry.message).trim();
     if (!body) continue;
+    let inFence = false;
+    const intentLines = [];
     for (const raw of body.split('\n')) {
       const line = raw.trim();
-      if (!line || line.startsWith(String.fromCharCode(96).repeat(3)) || line.startsWith('~~~')) continue;
-      if (line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+      if (!line) continue;
+      if (line.startsWith(String.fromCharCode(96).repeat(3)) || line.startsWith('~~~')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+      intentLines.push(line);
       if (role === 'user' && HANDOFF_DECISION_RE.test(line) && !PROPOSED_RE.test(line)) add('decisions', line, entry.index, role);
       if (role === 'user' && CONSTRAINT_RE.test(line)) add('constraints', line, entry.index, role);
       if (role === 'assistant' && PROPOSED_RE.test(line)) add('proposals', line, entry.index, role);
       if (STATUS_RE.test(line)) add('progress', line, entry.index, role);
       if (QUESTION_RE.test(line) || /\b(waiting for|depends on|if we|unless)\b/i.test(line)) add('open', line, entry.index, role);
     }
-    if (role === 'user') {
-      if (USER_IDEA_RE.test(body)) add('ideas', body, entry.index, role, 1400);
-      if (USER_ACTION_RE.test(body)) add('actions', body, entry.index, role, 1400);
+    const intentBody = intentLines.join(' ').trim();
+    if (role === 'user' && intentBody) {
+      if (USER_IDEA_RE.test(intentBody)) add('ideas', intentBody, entry.index, role, 1400);
+      if (USER_ACTION_RE.test(intentBody)) add('actions', intentBody, entry.index, role, 1400);
     }
   }
 
