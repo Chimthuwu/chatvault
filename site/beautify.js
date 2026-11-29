@@ -412,7 +412,7 @@ function cleanHandoffIntentText(value) {
     if (/<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
     kept.push(line);
   }
-  return kept.join(' ').replace(/\s+/g, ' ').trim();
+  return kept.join('\n').replace(/[ \t]+/g, ' ').trim();
 }
 
 function parseHandoffTranscript(text) {
@@ -489,21 +489,28 @@ export function buildAgentHandoff(input, titleHint = '') {
     if (role !== 'user' && role !== 'assistant') continue;
     const body = messageToText(entry.message).trim();
     if (!body) continue;
-    const intentBody = role === 'user'
-      ? cleanHandoffIntentText(body)
-      : body.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('>') && !/^#{1,6}\s/.test(line) && !isHandoffNoiseLine(line) && !/^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)).join(' ');
-    const intentLines = intentBody ? [intentBody] : [];
+    const intentLines = [];
+    let inFence = false;
     for (const raw of body.split('\n')) {
       const line = raw.trim();
-      if (!line || isHandoffNoiseLine(line) || /^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
-      if (line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+      if (line.startsWith(String.fromCharCode(96).repeat(3)) || line.startsWith('~~~')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence || !line || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+      if (isHandoffNoiseLine(line) || /^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
+      intentLines.push(line);
+    }
+    const cleanedUserText = role === 'user' ? cleanHandoffIntentText(body) : '';
+    const classifiedLines = role === 'user' ? cleanedUserText.split('\n').filter(Boolean) : intentLines;
+    for (const line of classifiedLines) {
       if (role === 'user' && HANDOFF_DECISION_RE.test(line) && !PROPOSED_RE.test(line)) add('decisions', line, entry.index, role);
       if (role === 'user' && CONSTRAINT_RE.test(line)) add('constraints', line, entry.index, role);
       if (role === 'assistant' && PROPOSED_RE.test(line)) add('proposals', line, entry.index, role);
       if (STATUS_RE.test(line)) add('progress', line, entry.index, role);
       if (QUESTION_RE.test(line) || /\b(waiting for|depends on|if we|unless)\b/i.test(line)) add('open', line, entry.index, role);
     }
-    const classifiedBody = role === 'user' ? intentBody : intentLines.join(' ').trim();
+    const classifiedBody = (role === 'user' ? classifiedLines : intentLines).join(' ').trim();
     if (role === 'user' && classifiedBody) {
       if (USER_IDEA_RE.test(classifiedBody)) add('ideas', classifiedBody, entry.index, role, 1400);
       if (USER_ACTION_RE.test(classifiedBody)) add('actions', classifiedBody, entry.index, role, 1400);
