@@ -36,7 +36,19 @@ Tests: 25/25 passing (`npm test`). Live: https://chatvault.nyan-anonymous-d45.wo
   - citation and memory markers (`filecite`, `<Cite ... />`, `<MemoryCite />`)
   - ChatGPT UI markup such as `<badge>` in assistant replies
   - the export ends on a tool call and its result, with no closing reply (the chat may still have been running)
-  - To decide: hide, collapse or label this content by default, with an option to keep the raw record. Do not strip text from code fences or from what the user typed. Cause not investigated yet.
+  - **Fix written on branch `fix/export-internal-content`; leave unchecked until verified on a live export.**
+    - Cause: browser extraction dropped only messages ChatGPT marks as hidden. JSON import and share-page extraction did not filter tool traffic either.
+    - Behaviour: tool calls, tool results and system messages are left out of readable output and kept under `internalMessages` in the JSON export (also inside ZIPs, so those still contain this content). Messages ChatGPT marks as hidden are not recorded.
+    - Assistant replies, outside code: citation/memory markers are removed and `<badge>` is replaced by its text; the original is kept in `metadata.originalText`. Removed citations are not turned into links. User text and plain `{role, content}` imports are unchanged. Other UI tags such as `<box>` are left alone.
+    - Tool messages with images and `canmore.*` (Canvas) calls are kept.
+    - A warning appears when a chat ends on tool activity with no final reply. The missing reply cannot be recovered.
+    - Also: terminal status lines and inline badges no longer reach Agent Handoff. Userscript bumped to 3.6.5.
+    - Tests: 50/51 pass, using synthetic records. The message shapes (`recipient`, `author.role`, citation tokens) have not been checked against a live ChatGPT response.
+    - To verify: export a real chat that used tools, Canvas and image generation with userscript 3.6.5; compare Markdown, HTML, PDF and JSON.
+    - Existing exports and conversations already in the local archive are not rewritten; export them again from ChatGPT.
+    - Page-DOM fallback extraction is not filtered by this change.
+- [ ] JSON import drops image-only records that have no URL (browser extraction shows an `[Image attachment]` placeholder instead).
+- [ ] Agent Handoff returns an empty brief for pasted plain text without `## 1. You` style headings (the one failing test, which also expects old section headings). Decide how to attribute text of unknown authorship before fixing; do not assume the user wrote it.
 - [ ] Verify DOM adapters against live logged-in pages for Claude, Gemini, Grok and DeepSeek; update selectors where they drifted. Needs a real browser session per platform.
 - [ ] Test public `/share/` pages end to end (the original successful export was a logged-in `/c/` conversation).
 - [ ] Add Playwright smoke tests for the web UI (tabs, preview, six download buttons) and the userscript toolbar.
