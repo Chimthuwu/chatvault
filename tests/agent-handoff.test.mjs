@@ -152,6 +152,7 @@ test('terminal screenshots do not replace the user task with text displayed insi
         '**VOLLEY OS**',
         '<badge color="success">RUNNING</badge>',
         'I would introduce a consistent visual language.',
+        "I'd improve the existing terminal around three things.",
         '<box background="surface-secondary">',
         '<badge color="warning">PAUSED</badge>',
         '</box>',
@@ -176,6 +177,7 @@ test('terminal screenshots do not replace the user task with text displayed insi
   assert.doesNotMatch(objective, /Pocket Heist|GameBoy green palette|Reviewer 05:07/);
   assert.doesNotMatch(ideas, /top down isometric|Pocket Heist|GameBoy green palette/);
   assert.doesNotMatch(proposals, /my terminal UX could be improved/);
+  assert.match(proposals, /I'd improve the existing terminal around three things/);
   assert.doesNotMatch(progress, /<badge|RUNNING|PAUSED|Milestone 1 of 5/);
   assert.match(actions, /my terminal UX could be improved/i);
   assert.match(brief, /434t34t34t354/);
