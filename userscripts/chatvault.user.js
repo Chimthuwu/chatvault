@@ -879,12 +879,53 @@ const CONSTRAINT_RE = /\b(must|must not|never|only|requires?|requirement|constra
 const STATUS_RE = /\b(already|currently|implemented|working|completed|done|built|deployed|verified|tested|existing|supports?)\b/i;
 const QUESTION_RE = /\?|\b(unknown|unclear|not sure|needs? confirmation|open question|pending|blocked|TODO|TBD|not decided|not yet)\b/i;
 const HANDOFF_DECISION_RE = /\b(decided|agreed|chose|approved|rejected|dropped|we will|going with|final choice)\b/i;
-const USER_IDEA_RE = /\b(?:would be cool|it(?:'|’)d be cool|would be nice|would love|maybe|might be worth|could be|would be great|it would be (?:great|nice|cool|interesting)|it'd be (?:great|nice|interesting))\b/i;
-const USER_ACTION_RE = /\b(?:please|can you|could you|would you|how (?:else )?can we|i want|i'd like|we need|need to|let's|help me|show me|give me|make|build|create|add|fix|update|improve|change|remove|replace|redesign|implement|inspect|review|test|verify|write|draft|continue with)\b/i;
+const USER_IDEA_RE = /\b(?:would be cool|it(?:'|’)d be cool|would be nice|would love|maybe|might be worth|could be (?:cool|useful|interesting)|would be great|it would be (?:great|nice|cool|interesting)|it'd be (?:great|nice|interesting))\b/i;
+const USER_ACTION_RE = /\b(?:please|can you|could you|would you|how (?:else )?can we|i want|i'd like|we need|need to|let's|help me|show me|give me|make|build|create|add|fix|update|improve|change|remove|replace|redesign|implement|inspect|review|test|verify|write|draft|continue with|could be improved|needs? (?:some )?improvement|would benefit from|go right ahead|go ahead|do (?:your|ur) thing|carry on|proceed)\b/i;
 
 function handoffExcerpt(value, limit = 420) {
   const clean = stripMd(value).replace(/\s+/g, ' ').trim();
   return clean.length <= limit ? clean : clean.slice(0, limit - 1).trimEnd() + '…';
+}
+
+// Screenshots and terminal transcripts are often pasted as text alongside the
+// actual request. Keep the human sentence, but don't classify the UI as intent.
+function looksLikeTerminalUi(value) {
+  return /(?:Volley OS\s*[›>]|\bPaused\b|\bMilestone\s+\d+\s+of\s+\d+|[─━│┃]{3,}|[●○]{2,}|\b(?:Writer|Builder|Reviewer)\s+\d{1,2}:\d{2})/iu.test(value);
+}
+
+function isHandoffNoiseLine(line) {
+  if (/^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer|math)\b/i.test(line)) return true;
+  if (/^(?:Volley OS\s*[›>]|Paused\b|Next:|Milestone\s+\d+\s+of\s+\d+|[●○◉◌┃│┌└╭╰─━]{2,})/u.test(line)) return true;
+  if (/^[│┃]/u.test(line) || /[─━]{8,}/u.test(line)) return true;
+  if (line.length > 180 && /(?:\s{3,}|[─━│┃●○])/u.test(line)) return true;
+  return false;
+}
+
+function cleanHandoffIntentText(value) {
+  const kept = [];
+  let inFence = false;
+  for (const raw of String(value || '').split('\n')) {
+    let line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith(String.fromCharCode(96).repeat(3)) || line.startsWith('~~~')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+    // A short request followed by a colon and a recognizable terminal dump is
+    // the user's instruction; the remainder is display content, not a prompt.
+    const colon = line.indexOf(':');
+    if (colon > 0 && colon < 180 && looksLikeTerminalUi(line.slice(colon + 1))) {
+      const prefix = line.slice(0, colon).trim();
+      if (USER_ACTION_RE.test(prefix) || /\bmy\s+.+\s+(?:could|needs? to)\b/i.test(prefix)) {
+        line = prefix;
+      }
+    }
+    if (isHandoffNoiseLine(line)) continue;
+    if (/<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
+    kept.push(line);
+  }
+  return kept.join('\n').replace(/[ \t]+/g, ' ').trim();
 }
 
 function parseHandoffTranscript(text) {
@@ -934,8 +975,14 @@ function buildAgentHandoff(input, titleHint = '') {
   const messages = isConversation ? input.messages : parseHandoffTranscript(text);
   const userMessages = messages.map((message, index) => ({ message, index: index + 1 }))
     .filter(({ message }) => message?.role === 'user' && messageToText(message).trim());
-  const latestUser = userMessages.at(-1);
-  const latestRequest = latestUser ? messageToText(latestUser.message).trim() : '';
+  const actionableUsers = userMessages.filter(({ message }) => {
+    const cleaned = cleanHandoffIntentText(messageToText(message));
+    return cleaned && (USER_ACTION_RE.test(cleaned) || USER_IDEA_RE.test(cleaned));
+  });
+  // A later bare repository/file link is supporting material, not a replacement
+  // for the user's actual task request.
+  const latestUser = actionableUsers.at(-1) || userMessages.at(-1);
+  const latestRequest = latestUser ? cleanHandoffIntentText(messageToText(latestUser.message)) || messageToText(latestUser.message).trim() : '';
   const fallbackTitle = titleHint || (typeof input === 'string'
     ? (text.match(/^#\s+(.+)$/m)?.[1] || 'Conversation handoff')
     : (input?.title || 'Conversation handoff'));
@@ -955,27 +1002,31 @@ function buildAgentHandoff(input, titleHint = '') {
     if (role !== 'user' && role !== 'assistant') continue;
     const body = messageToText(entry.message).trim();
     if (!body) continue;
-    let inFence = false;
     const intentLines = [];
+    let inFence = false;
     for (const raw of body.split('\n')) {
       const line = raw.trim();
-      if (!line) continue;
       if (line.startsWith(String.fromCharCode(96).repeat(3)) || line.startsWith('~~~')) {
         inFence = !inFence;
         continue;
       }
-      if (inFence || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+      if (inFence || !line || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+      if (isHandoffNoiseLine(line) || /^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
       intentLines.push(line);
+    }
+    const cleanedUserText = role === 'user' ? cleanHandoffIntentText(body) : '';
+    const classifiedLines = role === 'user' ? cleanedUserText.split('\n').filter(Boolean) : intentLines;
+    for (const line of classifiedLines) {
       if (role === 'user' && HANDOFF_DECISION_RE.test(line) && !PROPOSED_RE.test(line)) add('decisions', line, entry.index, role);
       if (role === 'user' && CONSTRAINT_RE.test(line)) add('constraints', line, entry.index, role);
       if (role === 'assistant' && PROPOSED_RE.test(line)) add('proposals', line, entry.index, role);
       if (STATUS_RE.test(line)) add('progress', line, entry.index, role);
       if (QUESTION_RE.test(line) || /\b(waiting for|depends on|if we|unless)\b/i.test(line)) add('open', line, entry.index, role);
     }
-    const intentBody = intentLines.join(' ').trim();
-    if (role === 'user' && intentBody) {
-      if (USER_IDEA_RE.test(intentBody)) add('ideas', intentBody, entry.index, role, 1400);
-      if (USER_ACTION_RE.test(intentBody)) add('actions', intentBody, entry.index, role, 1400);
+    const classifiedBody = (role === 'user' ? classifiedLines : intentLines).join(' ').trim();
+    if (role === 'user' && classifiedBody) {
+      if (USER_IDEA_RE.test(classifiedBody)) add('ideas', classifiedBody, entry.index, role, 1400);
+      if (USER_ACTION_RE.test(classifiedBody)) add('actions', classifiedBody, entry.index, role, 1400);
     }
   }
 
@@ -987,7 +1038,7 @@ function buildAgentHandoff(input, titleHint = '') {
     .filter(value => !/(?:^|\/)(?:mnt\/data|tmp|temp|src_extracted|extracted)(?:\/|$)/i.test(value) && !/^sandbox:/i.test(value))
     .slice(0, 40);
   const repos = [...new Set(text.match(REPO_RE) || [])].slice(0, 20);
-  const firstRequest = userMessages[0] ? handoffExcerpt(messageToText(userMessages[0].message), 1200) : '';
+  const firstRequest = userMessages[0] ? handoffExcerpt(cleanHandoffIntentText(messageToText(userMessages[0].message)) || messageToText(userMessages[0].message), 1200) : '';
   const latestText = latestRequest.length > 3500 ? latestRequest.slice(0, 3500).trimEnd() + '\n\n[Latest request truncated; consult the full transcript.]' : latestRequest;
   const metadata = isConversation ? input.metadata || {} : {};
 
