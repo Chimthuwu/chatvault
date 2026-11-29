@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   protectContent, restoreContent, beautifyMarkdown, generateToc, formatDate,
-  buildIntelligenceReport, buildEditorialPrompt, detectInputType, beautifyConversation, STYLES
+  buildIntelligenceReport, buildEditorialPrompt, detectInputType, beautifyConversation, STYLES,
+  detectLanguage, labelFences, htmlToMarkdown, normalizeLists
 } from '../site/beautify.js';
 import { toConversation } from '../site/core.js';
 
@@ -164,4 +165,93 @@ test('agent handoff separates decisions, constraints, proposals and open questio
   const actions = handoff.split('## Potential next actions')[1].split('## Relevant files')[0];
   assert.doesNotMatch(actions, /could add an optional agent bundle/);
   assert.match(handoff, /We decided to use local browser storage/);
+});
+
+test('protectContent masks multi-line blockquotes but keeps metadata quote lines live', () => {
+  const input = [
+    '# Title',
+    '',
+    '> **Title:** Keep me live',
+    '',
+    '> quoted line one',
+    '> quoted line two with https://quoted.example/url',
+    '',
+    'Outside text.'
+  ].join('\n');
+  const { text, tokens } = protectContent(input);
+  assert.ok(text.includes('> **Title:** Keep me live'), 'metadata quote must stay live');
+  assert.doesNotMatch(text, /> quoted line one/, 'quote block must be masked');
+  assert.equal(restoreContent(text, tokens), input);
+});
+
+test('beautifyMarkdown leaves quoted content untouched', () => {
+  const input = [
+    '# Title',
+    '',
+    '> **Source:** https://example.com/chat',
+    '',
+    '> quoted *emphasis* and 1. numbers',
+    '> second quoted line',
+    '',
+    'body text'
+  ].join('\n');
+  const out = beautifyMarkdown(input, { style: 'clean' });
+  assert.match(out, /> quoted \*emphasis\* and 1\. numbers/);
+});
+
+test('detectLanguage recognises common languages and gives up politely', () => {
+  assert.equal(detectLanguage('def main():\n    print("hi")'), 'python');
+  assert.equal(detectLanguage('const x = 1;\nconsole.log(x);'), 'js');
+  assert.equal(detectLanguage('{"a": 1}'), 'json');
+  assert.equal(detectLanguage('SELECT id FROM users;'), 'sql');
+  assert.equal(detectLanguage('npm install left-pad'), 'bash');
+  assert.equal(detectLanguage('just some words here'), '');
+});
+
+test('labelFences fills unlabeled fence languages inside beautifyMarkdown', () => {
+  const input = ['```', 'def hello():', '    print("world")', '```', '', 'done'].join('\n');
+  const out = beautifyMarkdown(input, { style: 'clean' });
+  assert.match(out, /```python/);
+  const untouched = beautifyMarkdown(input, { style: 'raw' });
+  assert.ok(untouched.startsWith('```\n'), 'raw style stays untouched');
+});
+
+test('htmlToMarkdown converts conservatively', () => {
+  const html = [
+    '<div>',
+    '<h2>Section</h2>',
+    '<p>Hello <strong>world</strong> &amp; friends. <a href="https://example.com">link</a></p>',
+    '<ul><li>one</li><li>two</li></ul>',
+    '<pre><code class="language-py">x = 1</code></pre>',
+    '</div>'
+  ].join('\n');
+  const md = htmlToMarkdown(html);
+  assert.match(md, /## Section/);
+  assert.match(md, /\*\*world\*\* & friends/);
+  assert.match(md, /\[link\]\(https:\/\/example\.com\)/);
+  assert.match(md, /^- one$/m);
+  assert.match(md, /```py\nx = 1\n```/);
+  assert.doesNotMatch(md, /<div>/);
+  assert.equal(detectInputType(html), 'html');
+  const beautified = beautifyMarkdown(html, { style: 'clean' });
+  assert.match(beautified, /# Section/, 'heading survives the full pipeline');
+});
+
+test('normalizeLists repairs ragged nested indentation', () => {
+  const input = [
+    '- top',
+    '    - nested three spaces deep plus one',
+    '  - nested two',
+    '- back to top',
+    '',
+    'prose resets context',
+    '      - very deep orphan'
+  ].join('\n');
+  const out = normalizeLists(input);
+  const lines = out.split('\n');
+  assert.equal(lines[0], '- top');
+  assert.match(lines[1], /^ {2}- /);
+  assert.match(lines[2], /^ {2}- /);
+  assert.equal(lines[3], '- back to top');
+  assert.equal(lines[6], '- very deep orphan');
 });

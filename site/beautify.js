@@ -79,6 +79,22 @@ export function protectContent(sourceText) {
     masked.push(fences.store(block.join('\n')));
   }
 
+  // Protect contiguous blockquote runs so normalizers never rewrite quoted
+  // content. Metadata-header quote lines (Title/Source/…) stay live: the
+  // pipeline consumes and re-emits those deliberately.
+  const quoted = tokenizer(masked.join('\n'), 'Q');
+  const qLines = masked;
+  const qMasked = [];
+  for (let i = 0; i < qLines.length;) {
+    if (!/^\s*>/.test(qLines[i]) || META_LINE_RE.test(qLines[i])) { qMasked.push(qLines[i++]); continue; }
+    const block = [];
+    while (i < qLines.length && /^\s*>/.test(qLines[i]) && !META_LINE_RE.test(qLines[i])) block.push(qLines[i++]);
+    if (block.length >= 2) qMasked.push(quoted.store(block.join('\n')));
+    else qMasked.push(...block);
+  }
+  masked.length = 0;
+  masked.push(...qMasked);
+
   const inline = tokenizer(masked.join('\n'), 'I');
   let out = '';
   const maskedText = masked.join('\n');
@@ -96,7 +112,7 @@ export function protectContent(sourceText) {
     }
     out += maskedText[i++];
   }
-  return { text: out, tokens: new Map([...fences.tokens, ...inline.tokens]) };
+  return { text: out, tokens: new Map([...fences.tokens, ...quoted.tokens, ...inline.tokens]) };
 }
 
 export function restoreContent(text, tokens) {
@@ -111,6 +127,8 @@ export function restoreContent(text, tokens) {
 // ---------- normalizers ----------
 
 const META_RE = /^\s*>?\s*\*{0,2}(Title|Source|Exported|Messages|Platform|Extraction)\*{0,2}\s*:\s*(.*?)\s*$/i;
+// Same metadata matcher without the trailing value group — used while masking blockquotes.
+const META_LINE_RE = /^\s*>?\s*\*{0,2}(Title|Source|Exported|Messages|Platform|Extraction)\*{0,2}\s*:/i;
 const SEPARATOR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,}|={4,})\s*$/;
 
 export function extractMetadata(text) {
@@ -188,13 +206,109 @@ export function normalizeSeparators(text) {
 }
 
 export function normalizeLists(text) {
-  return String(text)
-    .split('\n')
-    .map(line => line.replace(/^(\s*)([*+])\s+/, (_, indent, marker) => {
-      const width = Math.floor(indent.length / 2) * 2;
-      return ' '.repeat(width) + (marker === '*' || marker === '+' ? '-' : marker) + ' ';
-    }))
-    .join('\n');
+  const lines = String(text).split('\n');
+  const out = [];
+  const stack = []; // indent widths of open nesting levels, ascending
+  for (const line of lines) {
+    const match = line.match(/^(\s*)([*+-]|\d+[.)])\s+/);
+    if (!match) {
+      if (line.trim()) stack.length = 0; // prose ends the current list context
+      out.push(line);
+      continue;
+    }
+    const marker = match[2];
+    const indent = match[1].replace(/\t/g, '  ').length;
+    let target;
+    const exact = stack.find(width => Math.abs(width - indent) <= 1);
+    if (exact !== undefined) target = exact;
+    else if (stack.length && indent > stack[stack.length - 1]) target = stack[stack.length - 1] + 2;
+    else if (stack.length) {
+      const shallower = [...stack].reverse().find(width => width < indent);
+      target = shallower !== undefined ? shallower : 0;
+    } else target = 0;
+    if (!stack.includes(target)) { stack.push(target); stack.sort((a, b) => a - b); }
+    const normalizedMarker = marker === '*' || marker === '+' ? '-' : marker;
+    out.push(' '.repeat(target) + normalizedMarker + line.slice(match[0].length - 1));
+  }
+  return out.join('\n');
+}
+
+// ---------- language detection for unlabeled code fences ----------
+
+export function detectLanguage(code) {
+  const value = String(code ?? '');
+  if (!value.trim()) return '';
+  const lines = value.split('\n');
+  const trimmedEnd = value.trim();
+  if (/^[[{]/.test(trimmedEnd) && /[\]}]$/.test(trimmedEnd)) {
+    try { JSON.parse(trimmedEnd); return 'json'; } catch { /* not JSON */ }
+  }
+  if (/^\s*<\?xml|<!doctype html|<\/?(html|body|head|div|p|span|script|table)\b/i.test(value)) return 'html';
+  if (/^\s*(?:[.#]?[\w-]+\s*\{[^{}]*:[^{}]*(?:;|\})|\s*@media\b|\s*@keyframes\b)/m.test(value) && !/\b(function|const|def)\b/.test(value)) return 'css';
+  if (/\b(fn\s+\w+|let\s+mut|impl\s|pub\s+fn|use\s+std::)/.test(value)) return 'rust';
+  if (/\bfunc\s+\w+|package\s+main\b/.test(value)) return 'go';
+  if (/\b(SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE)\b/i.test(value)) return 'sql';
+  if (/^\s*def\s+\w+\s*\(|^\s*(import|from)\s+\w+|^\s*print\(|if\s+__name__\s*==/.test(value)) return 'python';
+  if (/^\s*(?:sudo\s+)?(?:cd|npm|npx|pnpm|yarn|pip3?|git|curl|wget|ls|echo|export|mkdir|rm|mv|cp|docker|kubectl|brew|apt)\s|^\s*#!\s*\/bin\/(ba)?sh/.test(value)) return 'bash';
+  if (/:\s*(string|number|boolean|any|void)\b|\binterface\s+\w+\s*\{|\btype\s+\w+\s*=/.test(value)) return 'ts';
+  if (/\b(function\b|=>|console\.log|\bconst\s|\blet\s|\brequire\(|\bmodule\.exports)/.test(value)) return 'js';
+  if (/^\s*[\w.-]+:\s*(\S|$)/m.test(value) && !/[{};]/.test(value)) return 'yaml';
+  if (/^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s)/m.test(value) && !/[{};]/.test(value)) return 'markdown';
+  return '';
+}
+
+export function labelFences(text) {
+  const lines = String(text).split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const open = lines[i].match(/^(\s*)(`{3,}|~{3,})(.*)$/);
+    if (!open || open[3].trim()) continue;
+    const marker = open[2];
+    const body = [];
+    let closed = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j].trim() === marker.trim()) { closed = true; break; }
+      body.push(lines[j]);
+    }
+    if (!closed) continue;
+    const lang = detectLanguage(body.join('\n'));
+    if (lang) lines[i] = open[1] + marker + lang;
+    i += body.length + 1; // skip the fenced body
+  }
+  return lines.join('\n');
+}
+
+// ---------- conservative HTML to Markdown ----------
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'" };
+
+export function htmlToMarkdown(html) {
+  let text = String(html ?? '');
+  text = text.replace(/<pre[^>]*>\s*<code([^>]*)>([\s\S]*?)<\/code>\s*<\/pre>/gi, (_, attrs, code) => {
+    const lang = (attrs.match(/class=["'][^"']*language-([\w-]+)/i) || [])[1] || '';
+    return '\n```' + lang + '\n' + code.replace(/\s+$/, '') + '\n```\n';
+  });
+  text = text.replace(/<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (m, href, label) => {
+    const inner = label.replace(/<[^>]+>/g, '').trim();
+    return inner ? `[${inner}](${href})` : '';
+  });
+  text = text.replace(/<img\s[^>]*src=["']([^"']+)["'][^>]*?(?:alt=["']([^"']*)["'][^>]*?)?\/?>/gi,
+    (m, src, alt) => `![${alt || ''}](${src})`);
+  text = text.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, body) =>
+    `\n${'#'.repeat(Number(level))} ${body.replace(/<[^>]+>/g, '').trim()}\n`);
+  text = text.replace(/<li[^>]*>/gi, '\n- ');
+  text = text.replace(/<\/(?:p|div|li|ul|ol|tr|table|section|article|blockquote)>/gi, '\n');
+  text = text.replace(/<br\s*\/?>/gi, '\n');
+  text = text.replace(/<(?:strong|b)>([\s\S]*?)<\/(?:strong|b)>/gi, '**$1**');
+  text = text.replace(/<(?:em|i)>([\s\S]*?)<\/(?:em|i)>/gi, '*$1*');
+  text = text.replace(/<code>([\s\S]*?)<\/code>/gi, '`$1`');
+  text = text.replace(/<[^>]+>/g, '');
+  text = text.replace(/&(#\d+|#x[0-9a-f]+|\w+);/gi, (m, entity) => {
+    const key = entity.toLowerCase();
+    if (ENTITIES[key]) return ENTITIES[key];
+    const num = key.startsWith('#x') ? parseInt(key.slice(2), 16) : key.startsWith('#') ? parseInt(key.slice(1), 10) : NaN;
+    return Number.isFinite(num) ? String.fromCodePoint(num) : m;
+  });
+  return text.replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
 export function normalizeTables(text) {
@@ -312,7 +426,11 @@ export function beautifyMarkdown(input, options = {}) {
   if (style === 'raw') return source;
 
   const detected = extractMetadata(source);
-  const { text: masked, tokens } = protectContent(source);
+  const source2 = detectInputType(source) === 'html' && options.htmlToMarkdown !== false
+    ? htmlToMarkdown(source)
+    : source;
+  const detected2 = source2 === source ? detected : { ...detected, ...extractMetadata(source2) };
+  const { text: masked, tokens } = protectContent(source2);
   let out = masked;
 
   if (options.normalize !== false) {
@@ -328,11 +446,12 @@ export function beautifyMarkdown(input, options = {}) {
   const wantToc = options.toc !== false && (options.toc || style === 'report' || style === 'kb');
   const tocBlock = wantToc ? generateToc(out) : '';
   out = restoreContent(out, tokens);
+  if (options.fenceLanguages !== false) out = labelFences(out);
   out = out.split('\n').filter(line => !META_RE.test(line)).join('\n').replace(/^\n+/, '');
 
   if (style === 'kb') out = enrichKnowledgeBase(out);
 
-  const meta = { ...detected, ...(options.metadata || {}) };
+  const meta = { ...detected2, ...(options.metadata || {}) };
   const wantHeader = options.metadataHeader !== false && (style === 'report' || style === 'kb' || options.metadataHeader);
   const header = wantHeader ? formatMetadataHeader(meta) : '';
   const front = [header.trim(), tocBlock.trim()].filter(Boolean).join('\n\n');
@@ -455,7 +574,9 @@ export function buildAgentHandoff(input, titleHint = '') {
 
 // ---------- extractive intelligence report (no invention, no network) ----------
 
-const DECISION_RE = /\b(decided|decision|agreed|chose|approved|rejected|dropped|we will|going with|final choice)\b/i;
+const DECISION_RE = /\b(decided|decision|agreed|chose|approved|we will|going with|final choice)\b/i;
+const REJECTED_RE = /\b(rejected|dropped|decided against|ruled out|vetoed|scrapped|won'?t (?:do|use|ship|build)|not (?:doing|using|building|shipping))\b/i;
+const IMPLEMENTED_RE = /\b(already (?:implemented|built|shipped|deployed|landed|merged|done)|implemented|shipped|deployed|landed|merged|is (?:now )?(?:live|working|done)|completed|verified|tested and (?:works|passing))\b/i;
 const OPEN_RE = /\b(todo|next steps?|pending|remaining|not built|blocked|unfinished|open question|deferred|needs? (?:a |to )?)\b/i;
 const NEXT_RE = /\b(next steps?|action item|follow[- ]?up|we should|you should|must|implement)\b/i;
 const FILE_RE = /\b(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:m?js|jsx|ts|tsx|py|md|json|ya?ml|rs|go|sh|sql|html|css)\b/g;
@@ -471,7 +592,7 @@ export function buildIntelligenceReport(input, titleHint = '') {
   const title = titleHint || (typeof input === 'string'
     ? (text.match(/^#\s+(.+)$/m)?.[1] || 'Conversation')
     : (input.title || 'Conversation'));
-  const buckets = { decisions: [], open: [], next: [], files: new Set(), repos: new Set(), code: [] };
+  const buckets = { decisions: [], implemented: [], rejected: [], open: [], next: [], files: new Set(), repos: new Set(), code: [] };
   let context = 'Message';
   let fence = null;
   const seen = new Set();
@@ -501,6 +622,8 @@ export function buildIntelligenceReport(input, titleHint = '') {
       buckets[key].push({ value, context });
     };
     if (DECISION_RE.test(clean)) add('decisions');
+    if (IMPLEMENTED_RE.test(clean)) add('implemented');
+    if (REJECTED_RE.test(clean)) add('rejected');
     if (OPEN_RE.test(clean)) add('open');
     if (NEXT_RE.test(clean)) add('next');
     for (const match of clean.matchAll(FILE_RE)) buckets.files.add(match[0]);
@@ -518,6 +641,8 @@ export function buildIntelligenceReport(input, titleHint = '') {
     '> Verify each item against the original conversation before acting on it.',
     '',
     section('Decisions & conclusions', buckets.decisions),
+    section('Implemented / working', buckets.implemented),
+    section('Rejected approaches', buckets.rejected),
     section('Unfinished / blocked', buckets.open),
     section('Next steps & actions', buckets.next),
     '## Files & repositories mentioned\n',
