@@ -361,7 +361,7 @@ export function beautifyConversation(conv, options = {}) {
 }
 
 
-const PROPOSED_RE = /\b(propose|proposed|suggest|suggested|could|might|maybe|consider|option|idea|would be nice|possibly)\b/i;
+const PROPOSED_RE = /\b(propose|proposed|suggest|suggested|could|might|maybe|consider|option|idea|would be nice|possibly|recommend(?:ation)?|i(?:'|’)d (?:recommend|suggest|introduce|improve|add|use|keep|focus)|i would (?:recommend|suggest|introduce|improve|add|use|keep|focus))\b/i;
 const CONSTRAINT_RE = /\b(must|must not|never|only|requires?|requirement|constraint|keep|preserve|avoid|do not|don't|cannot|can't)\b/i;
 const STATUS_RE = /\b(already|currently|implemented|working|completed|done|built|deployed|verified|tested|existing|supports?)\b/i;
 const QUESTION_RE = /\?|\b(unknown|unclear|not sure|needs? confirmation|open question|pending|blocked|TODO|TBD|not decided|not yet)\b/i;
