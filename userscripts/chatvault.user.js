@@ -982,6 +982,7 @@ function looksLikeTerminalUi(value) {
 function isHandoffNoiseLine(line) {
   if (/^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer|math)\b/i.test(line)) return true;
   if (/^(?:Volley OS\s*[›>]|Paused\b|Next:|Milestone\s+\d+\s+of\s+\d+|[●○◉◌┃│┌└╭╰─━]{2,})/u.test(line)) return true;
+  if (/^[●○◉◌]\s*(?:Writer|Builder|Reviewer)\s+\d{1,2}:\d{2}/iu.test(line)) return true;
   if (/^[│┃]/u.test(line) || /[─━]{8,}/u.test(line)) return true;
   if (line.length > 180 && /(?:\s{3,}|[─━│┃●○])/u.test(line)) return true;
   return false;
@@ -1098,7 +1099,8 @@ function buildAgentHandoff(input, titleHint = '') {
       }
       if (inFence || !line || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
       if (isHandoffNoiseLine(line) || /^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
-      intentLines.push(line);
+      const prose = line.replace(/<badge\b[^>]*>[^<]*<\/badge>/gi, '').trim();
+      if (prose) intentLines.push(prose);
     }
     const cleanedUserText = role === 'user' ? cleanHandoffIntentText(body) : '';
     const classifiedLines = role === 'user' ? cleanedUserText.split('\n').filter(Boolean) : intentLines;
