@@ -30,6 +30,13 @@ Tests: 25/25 passing (`npm test`). Live: https://chatvault.nyan-anonymous-d45.wo
 
 ## Next (real, doable)
 
+- [ ] Exports keep ChatGPT-internal content. Seen in one real 27-message ChatGPT export (extraction: "ChatGPT backend data", 29 Nov 2026); the Markdown and HTML files both contained it:
+  - raw tool-call JSON (`{"query": ...}`, `{"path": ..., "args": ...}`) listed as Assistant messages
+  - raw Tool messages, some cut off with `... (truncated)` by a tool response budget stated in the output itself
+  - citation and memory markers (`filecite`, `<Cite ... />`, `<MemoryCite />`)
+  - ChatGPT UI markup such as `<badge>` in assistant replies
+  - the export ends on a tool call and its result, with no closing reply (the chat may still have been running)
+  - To decide: hide, collapse or label this content by default, with an option to keep the raw record. Do not strip text from code fences or from what the user typed. Cause not investigated yet.
 - [ ] Verify DOM adapters against live logged-in pages for Claude, Gemini, Grok and DeepSeek; update selectors where they drifted. Needs a real browser session per platform.
 - [ ] Test public `/share/` pages end to end (the original successful export was a logged-in `/c/` conversation).
 - [ ] Add Playwright smoke tests for the web UI (tabs, preview, six download buttons) and the userscript toolbar.
