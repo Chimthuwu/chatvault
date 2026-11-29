@@ -577,7 +577,13 @@ function runBeautify() {
     let source = $('beautify-input').value.trim();
     let conv = null;
     let meta = {};
-    if (!source && state.conversation) source = renderMarkdown(state.conversation);
+    if (!source && state.conversation) {
+      conv = state.conversation;
+      source = renderMarkdown(state.conversation);
+    }
+    else if (state.conversation && source === renderMarkdown(state.conversation)) {
+      conv = state.conversation;
+    }
     if (!source) throw new Error('Paste a document above, or extract a conversation first.');
 
     if (detectInputType(source) === 'json') {
@@ -597,7 +603,7 @@ function runBeautify() {
     });
     const report = $('opt-report').checked ? buildIntelligenceReport(source) : '';
     const prompt = buildEditorialPrompt(source);
-    const handoff = buildAgentHandoff(source);
+    const handoff = buildAgentHandoff(conv || source);
     state.beautified = { source, beautified, report, prompt, handoff, style, conv };
 
     $('before-md').textContent = source;
