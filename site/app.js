@@ -581,6 +581,9 @@ function runBeautify() {
       conv = state.conversation;
       source = renderMarkdown(state.conversation);
     }
+    else if (state.conversation && source === renderMarkdown(state.conversation)) {
+      conv = state.conversation;
+    }
     if (!source) throw new Error('Paste a document above, or extract a conversation first.');
 
     if (detectInputType(source) === 'json') {
