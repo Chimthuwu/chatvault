@@ -9,6 +9,7 @@ const parts = [
   'site/archive.js',
   'site/beautify.js',
   'site/extract-browser.js',
+  'site/images.js',
   'userscripts/chatvault-main.js'
 ];
 

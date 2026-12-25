@@ -4,13 +4,23 @@
 // ==UserScript==
 // @name         ChatVault — Export any LLM chat (MD / PDF / ZIP)
 // @namespace    https://github.com/Chimthuwu/chatvault
-// @version      3.6.4
+// @version      3.7.0
 // @updateURL    https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
 // @downloadURL  https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
 // @description  Vertical ChatVault sidebar with agent handoff, ChatGPT archive and beautify, exports, and automatic continuation retrieval.
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @connect      googleusercontent.com
+// @connect      google.com
+// @connect      oaiusercontent.com
+// @connect      chatgpt.com
+// @connect      claude.ai
+// @connect      grok.com
+// @connect      x.ai
+// @connect      twimg.com
+// @connect      *
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @match        https://claude.ai/*
@@ -64,6 +74,43 @@ function escapeHtml(value) {
   })[ch]);
 }
 
+function imageMarkdown(url, alt) {
+  const label = String(alt || 'Image').replace(/[\[\]\r\n]+/g, ' ').trim() || 'Image';
+  const target = String(url || '').replace(/[ ()\r\n]/g, ch => '%' + ch.charCodeAt(0).toString(16).padStart(2, '0'));
+  return `![${label}](${target})`;
+}
+
+// Matches code (group 1, left untouched) or a Markdown image (alt, url).
+const IMAGE_OR_CODE = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)|!\[([^\]\n]*)\]\(([^()\s]+)\)/g;
+
+function replaceImages(text, replacer) {
+  return String(text || '').replace(IMAGE_OR_CODE, (match, code, alt, url) => code ? match : replacer({ alt, url, match }));
+}
+
+function splitImages(text) {
+  const source = String(text || '');
+  const segments = [];
+  let last = 0;
+  for (const found of source.matchAll(IMAGE_OR_CODE)) {
+    if (found[1]) continue;
+    if (found.index > last) segments.push({ type: 'text', text: source.slice(last, found.index) });
+    segments.push({ type: 'image', alt: found[2], url: found[3] });
+    last = found.index + found[0].length;
+  }
+  if (last < source.length) segments.push({ type: 'text', text: source.slice(last) });
+  return segments;
+}
+
+function collectImageUrls(conv) {
+  const urls = new Set();
+  for (const message of conv?.messages || []) {
+    for (const segment of splitImages(messageToText(message))) {
+      if (segment.type === 'image') urls.add(segment.url);
+    }
+  }
+  return [...urls];
+}
+
 function contentToText(block) {
   if (!block) return '';
   if (typeof block === 'string') return block;
@@ -71,7 +118,7 @@ function contentToText(block) {
     case 'text': return String(block.text || '');
     case 'code': return '```' + (block.language || '') + '\n' + String(block.text || '') + '\n```';
     case 'math': return '$$\n' + String(block.text || '') + '\n$$';
-    case 'image': return block.url ? `![${block.alt || 'Image'}](${block.url})` : `[Image: ${block.alt || 'unavailable'}]`;
+    case 'image': return block.url ? imageMarkdown(block.url, block.alt) : `[Image: ${block.alt || 'unavailable'}]`;
     case 'file': return block.url ? `[${block.name || 'Attachment'}](${block.url})` : `[Attachment: ${block.name || 'file'}]`;
     case 'table': {
       const rows = Array.isArray(block.rows) ? block.rows : [];
@@ -215,7 +262,12 @@ function roleLabel(role) {
   return { user: 'You', assistant: 'Assistant', system: 'System', tool: 'Tool' }[role] || role;
 }
 
-function renderMarkdown(conv) {
+function renderMarkdown(conv, { imagePaths } = {}) {
+  // Inline data and page-local URLs are unreadable in a text file, so they become a short marker.
+  const readable = text => replaceImages(text, ({ alt, url, match }) => {
+    if (imagePaths?.has(url)) return imageMarkdown(imagePaths.get(url), alt);
+    return /^(data|blob|file-service|sediment):/i.test(url) ? `[Image: ${alt || 'Image'}]` : match;
+  });
   const meta = [
     `# ${conv.title || 'Conversation'}`,
     '',
@@ -230,19 +282,28 @@ function renderMarkdown(conv) {
     ''
   ];
   const body = (conv.messages || []).map((m, i) =>
-    `## ${i + 1}. ${roleLabel(m.role)}\n\n${timeLine(m)}${messageToText(m)}`
+    `## ${i + 1}. ${roleLabel(m.role)}\n\n${timeLine(m)}${readable(messageToText(m))}`
   ).join('\n\n---\n\n');
   return meta.join('\n') + body + '\n';
 }
 
-function renderMessageHtml(m, i) {
-  const body = messageToText(m).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
+function renderMessageHtml(m, i, images) {
+  const body = splitImages(messageToText(m)).map(segment => {
+    if (segment.type === 'text') {
+      return segment.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
+    }
+    const src = images?.get(segment.url)?.dataUrl ||
+      (/^(https?:|data:image\/)/i.test(segment.url) ? segment.url : '');
+    return src
+      ? `<img src="${escapeHtml(src)}" alt="${escapeHtml(segment.alt)}">`
+      : `[Image: ${escapeHtml(segment.alt || 'Image')} (not available)]`;
+  }).join('');
   return `<section class="message ${escapeHtml(m.role)}"><h2>${i + 1}. ${escapeHtml(roleLabel(m.role))}</h2>` +
     (m.timestamp ? `<p class="time">${escapeHtml(String(m.timestamp))}</p>` : '') +
     `<div class="body">${body}</div></section>`;
 }
 
-function renderHtml(conv, { print = false } = {}) {
+function renderHtml(conv, { print = false, images } = {}) {
   const warning = (conv.metadata?.warnings || []).length
     ? `<div class="warnings">${conv.metadata.warnings.map(w => `<p>⚠️ ${escapeHtml(w)}</p>`).join('')}</div>` : '';
   return `<!DOCTYPE html>
@@ -254,6 +315,7 @@ header{max-width:860px;margin:0 auto;padding:42px 24px 20px}h1{font-size:2rem;ma
 .meta{color:#5b7773;font-size:.85rem;line-height:1.7}.warnings{max-width:860px;margin:0 auto 20px;padding:12px 18px;background:#fff6e5;border-left:4px solid #e0a32b}
 main{max-width:860px;margin:0 auto;padding:0 24px 60px}.message{background:#fff;border:1px solid #d9e5e2;border-radius:12px;padding:20px 24px;margin:18px 0;break-inside:avoid}
 .message.user{background:#eff8f5;border-left:4px solid #14a98c}.message h2{font-size:1rem;margin:0 0 8px;color:#0f6c5c;text-transform:uppercase;letter-spacing:.06em}
+.body img{display:block;max-width:100%;max-height:920px;height:auto;margin:10px 0;break-inside:avoid}
 .time{font-size:.75rem;color:#7a918d;margin:0 0 12px}.body{white-space:normal;overflow-wrap:anywhere}
 header+main{border-top:1px solid #d9e5e2}@page{size:A4;margin:18mm}
 @media print{body{background:#fff}.message{box-shadow:none;border-color:#ccc}header{padding-top:0}}
@@ -261,7 +323,7 @@ header+main{border-top:1px solid #d9e5e2}@page{size:A4;margin:18mm}
 <header><h1>${escapeHtml(conv.title || 'Conversation')}</h1>
 <div class="meta">Source: ${escapeHtml(conv.source || 'local import')}<br>Exported: ${escapeHtml(conv.exportedAt || '')}<br>
 Platform: ${escapeHtml(conv.metadata?.platform || 'generic')} · Messages: ${conv.messages?.length || 0}</div></header>
-${warning}<main>${(conv.messages || []).map(renderMessageHtml).join('')}</main>
+${warning}<main>${(conv.messages || []).map((m, i) => renderMessageHtml(m, i, images)).join('')}</main>
 ${print ? '<script>window.addEventListener("load",()=>setTimeout(()=>window.print(),400));<\/script>' : ''}
 </body></html>`;
 }
@@ -347,9 +409,10 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-function openPrintWindow(html) {
+// Pass a popup opened during the click when the HTML takes a while to build, or it gets blocked.
+function openPrintWindow(html, popup) {
   if (typeof window === 'undefined') throw new Error('openPrintWindow requires a browser');
-  const popup = window.open('', '_blank');
+  popup = popup || window.open('', '_blank');
   if (!popup) throw new Error('Popup blocked. Allow popups for this site and try again.');
   popup.document.open();
   popup.document.write(html);
@@ -361,7 +424,8 @@ function openPrintWindow(html) {
 // Dependency-free ZIP and PDF writers for ChatVault.
 // ZIP uses the STORE method (no compression library needed).
 // PDF is a real, text-selectable A4 document using the standard Helvetica fonts.
-// Non-WinAnsi characters are transliterated; use "Print-perfect PDF" for full Unicode/images.
+// Non-WinAnsi characters are transliterated; use "Print-perfect PDF" for full Unicode.
+// Images are embedded when the caller supplies their JPEG bytes (makePdf's `images` map).
 
 
 
@@ -452,7 +516,7 @@ function wrap(text, width) {
   return lines.length ? lines : [''];
 }
 
-function pdfLines(conv) {
+function pdfLines(conv, images) {
   const lines = [{ text: conv.title || 'Conversation', font: 'F2', size: 17 }];
   lines.push({ text: `Source: ${conv.source || 'local import'}`, size: 9 });
   lines.push({ text: `Exported: ${conv.exportedAt || ''}  |  Platform: ${conv.metadata?.platform || 'generic'}`, size: 9 });
@@ -460,9 +524,22 @@ function pdfLines(conv) {
   lines.push({ text: ' ', size: 9 });
   for (const [i, m] of (conv.messages || []).entries()) {
     lines.push({ text: `--- ${i + 1}. ${roleLabel(m.role)} ${m.timestamp ? '(' + m.timestamp + ')' : ''} ---`, font: 'F2', size: 11 });
-    for (const raw of messageToText(m).split('\n')) {
-      if (raw.length > 96) lines.push(...wrap(raw, 96).map(text => ({ text, size: 10 })));
-      else lines.push({ text: raw, size: 10 });
+    const addText = value => {
+      for (const raw of value.split('\n')) {
+        if (raw.length > 96) lines.push(...wrap(raw, 96).map(text => ({ text, size: 10 })));
+        else lines.push({ text: raw, size: 10 });
+      }
+    };
+    for (const segment of splitImages(messageToText(m))) {
+      if (segment.type === 'text') {
+        const text = segment.text.replace(/^\n+|\n+$/g, '');
+        if (text) addText(text);
+      } else if (images?.get(segment.url)?.jpeg) {
+        lines.push({ image: images.get(segment.url) });
+      } else {
+        addText(`[Image: ${segment.alt || 'Image'} (not available)]`);
+        if (/^https?:/i.test(segment.url)) addText(segment.url);
+      }
     }
     lines.push({ text: ' ', size: 10 });
   }
@@ -470,40 +547,91 @@ function pdfLines(conv) {
   return lines;
 }
 
-// Minimal, valid PDF 1.4 with selectable text. Returns a Blob.
-function makePdf(conv) {
-  const lines = pdfLines(conv);
+// PDF strings are single-byte: one byte per character keeps WinAnsi text and xref offsets correct.
+function latin1(text) {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xFF;
+  return bytes;
+}
+
+// Minimal, valid PDF 1.4 with selectable text and embedded JPEG images. Returns a Blob.
+function makePdf(conv, { images } = {}) {
+  const lines = pdfLines(conv, images);
+  const pictures = [];
   const pages = [];
-  let current = [];
+  let current = { ops: [], used: new Set() };
   let y = 796;
-  for (const line of lines) {
+  const newPage = () => { pages.push(current); current = { ops: [], used: new Set() }; y = 796; };
+  const imageScale = ({ width, height }) => Math.min(0.75, 491 / width, 734 / height);
+  for (const [i, line] of lines.entries()) {
+    // Keep a message heading on the same page as the picture that follows it.
+    const next = line.size === 11 && lines[i + 1]?.image;
+    if (next && current.ops.length && y - 5 - next.height * imageScale(next) < 48) newPage();
+    if (line.image) {
+      const { width, height } = line.image;
+      const scale = imageScale(line.image);
+      const w = width * scale;
+      const h = height * scale;
+      if (current.ops.length && y + 10 - h < 48) newPage();
+      let index = pictures.indexOf(line.image);
+      if (index < 0) index = pictures.push(line.image) - 1;
+      const bottom = y + 10 - h;
+      current.ops.push(`q ${w.toFixed(2)} 0 0 ${h.toFixed(2)} 52 ${bottom.toFixed(2)} cm /Im${index} Do Q`);
+      current.used.add(index);
+      y = Math.floor(bottom - 18);
+      continue;
+    }
     const leading = (line.size || 10) + 4;
-    if (y < 62) { pages.push(current); current = []; y = 796; }
-    current.push(`BT /${line.font || 'F1'} ${line.size || 10} Tf 52 ${y} Td (${pdfText(line.text)}) Tj ET`);
+    if (y < 62) newPage();
+    current.ops.push(`BT /${line.font || 'F1'} ${line.size || 10} Tf 52 ${y} Td (${pdfText(line.text)}) Tj ET`);
     y -= leading;
   }
-  if (current.length || !pages.length) pages.push(current);
+  if (current.ops.length || !pages.length) pages.push(current);
 
+  // Objects: 1 catalog, 2 page tree, 3-4 fonts, then images, then a page + content pair per page.
+  const firstPage = 5 + pictures.length;
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
-    `<< /Type /Pages /Kids [${pages.map((_, i) => `${5 + i * 2} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+    `<< /Type /Pages /Kids [${pages.map((_, i) => `${firstPage + i * 2} 0 R`).join(' ')}] /Count ${pages.length} >>`,
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'
   ];
-  for (const content of pages) {
-    const stream = content.join('\n') + '\n';
-    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${objects.length + 2} 0 R >>`);
+  for (const picture of pictures) {
+    objects.push([
+      `<< /Type /XObject /Subtype /Image /Width ${picture.width} /Height ${picture.height} /ColorSpace /DeviceRGB ` +
+        `/BitsPerComponent 8 /Filter /DCTDecode /Length ${picture.jpeg.length} >>\nstream\n`,
+      picture.jpeg,
+      '\nendstream'
+    ]);
+  }
+  for (const page of pages) {
+    const stream = page.ops.join('\n') + '\n';
+    const xobjects = page.used.size
+      ? ` /XObject << ${[...page.used].map(i => `/Im${i} ${5 + i} 0 R`).join(' ')} >>` : '';
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${xobjects} >> /Contents ${objects.length + 2} 0 R >>`);
     objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}endstream`);
   }
 
-  let pdf = '%PDF-1.4\n';
+  const chunks = [];
+  let length = 0;
+  const write = part => {
+    const bytes = typeof part === 'string' ? latin1(part) : part;
+    chunks.push(bytes);
+    length += bytes.length;
+  };
+  write('%PDF-1.4\n');
   const offsets = [0];
-  objects.forEach((obj, i) => { offsets.push(pdf.length); pdf += `${i + 1} 0 obj\n${obj}\nendobj\n`; });
-  const xref = pdf.length;
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i <= objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return new Blob([encoder.encode(pdf)], { type: 'application/pdf' });
+  objects.forEach((obj, i) => {
+    offsets.push(length);
+    write(`${i + 1} 0 obj\n`);
+    [obj].flat().forEach(write);
+    write('\nendobj\n');
+  });
+  const xref = length;
+  write(`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`);
+  for (let i = 1; i <= objects.length; i++) write(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+  write(`trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(chunks, { type: 'application/pdf' });
 }
 
 async function blobBytes(blob) {
@@ -1249,12 +1377,39 @@ function detectPagePlatform() {
     { id: 'generic', label: 'Chat', selectors: ['article', '[role="article"]', '[data-testid*="message"]'] };
 }
 
+function imageSrc(img) {
+  return img?.currentSrc || img?.src || img?.getAttribute?.('src') || '';
+}
+
+// True for pictures that belong to the conversation, false for avatars, favicons and UI icons.
+function isContentImage(img) {
+  const src = imageSrc(img);
+  if (!src) return false;
+  const hint = `${img.getAttribute?.('class') || ''} ${img.getAttribute?.('data-test-id') || ''}`;
+  if (/avatar|favicon|icon|emoji|logo|profile/i.test(hint)) return false;
+  if (/favicon|googleusercontent\.com\/(a|ogw)\/|gstatic\.com\/.*\/(icons?|images\/branding)\//i.test(src)) return false;
+  const width = img.clientWidth || img.naturalWidth || img.width || 0;
+  const height = img.clientHeight || img.naturalHeight || img.height || 0;
+  return !(width && height && Math.max(width, height) < 48);
+}
+
+// Page chrome and the message composer: images in here are not part of the chat.
+const NOT_CHAT = 'nav, aside, header, footer, form, [role="navigation"], [role="banner"], [role="dialog"], [contenteditable="true"], bard-sidenav, input-area-v2, #cv3-toolbar';
+const TURN = 'user-query, model-response, [data-testid^="conversation-turn"], [data-message-author-role], article';
+
+function collectPageImages(root = document) {
+  const scope = root.querySelector('main') || root.body || root;
+  return Array.from(scope.querySelectorAll('img')).filter(img => isContentImage(img) && !img.closest(NOT_CHAT));
+}
+
 function nodeToMarkdown(node) {
   if (!node) return '';
   if (node.nodeType === 3) return String(node.textContent || '').replace(/\u00a0/g, ' ');
   if (node.nodeType !== 1) return '';
   const tag = node.tagName.toLowerCase();
-  if (['button', 'svg', 'script', 'style', 'textarea', 'input', 'nav', 'footer'].includes(tag)) return '';
+  // Chat sites wrap pictures in buttons, so keep a button's images and drop its labels.
+  if (tag === 'button') return Array.from(node.querySelectorAll('img')).map(nodeToMarkdown).join('');
+  if (['svg', 'script', 'style', 'textarea', 'input', 'nav', 'footer'].includes(tag)) return '';
   if (tag === 'br') return '\n';
   const children = () => Array.from(node.childNodes).map(nodeToMarkdown).join('');
   if (tag === 'pre') {
@@ -1270,9 +1425,10 @@ function nodeToMarkdown(node) {
   if (tag === 'a') {
     const href = node.getAttribute('href');
     const label = children().trim();
+    if (label.startsWith('![')) return label;
     return href ? `[${label || href}](${href})` : label;
   }
-  if (tag === 'img') return `![${node.alt || 'Image'}](${node.src || ''})`;
+  if (tag === 'img') return isContentImage(node) ? `\n\n${imageMarkdown(imageSrc(node), node.alt)}\n\n` : '';
   if (tag === 'li') return '- ' + children().trim() + '\n';
   if (tag === 'ul' || tag === 'ol') return '\n' + children() + '\n';
   if (tag === 'blockquote') return '\n' + children().trim().split('\n').map(l => '> ' + l).join('\n') + '\n';
@@ -1286,6 +1442,11 @@ function nodeToMarkdown(node) {
 function roleFromNode(node) {
   const direct = node.getAttribute?.('data-message-author-role') || node.getAttribute?.('data-role');
   if (direct) return direct.toLowerCase();
+  // Gemini and ChatGPT mark the whole turn, not every element inside it.
+  if (node.closest?.('user-query, [data-turn="user"]')) return 'user';
+  if (node.closest?.('model-response, [data-turn="assistant"]')) return 'assistant';
+  const owner = node.closest?.('[data-message-author-role]');
+  if (owner) return owner.getAttribute('data-message-author-role').toLowerCase();
   const aria = node.getAttribute?.('aria-label') || '';
   const match = aria.match(/message from (user|assistant|model|human)/i);
   if (match) return match[1].toLowerCase();
@@ -1298,32 +1459,74 @@ function roleFromNode(node) {
   return null;
 }
 
+const documentOrder = (a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1);
+
 function extractFromDOM(root = document, platform = detectPagePlatform()) {
-  const nodes = [];
-  const seenNodes = new Set();
+  const matched = new Set();
   for (const selector of platform.selectors) {
-    for (const el of root.querySelectorAll(selector)) {
-      if (!seenNodes.has(el)) { seenNodes.add(el); nodes.push(el); }
-    }
+    for (const el of root.querySelectorAll(selector)) matched.add(el);
   }
-  const raw = [];
-  for (const node of nodes) {
-    let role = roleFromNode(node);
+  // A match holding both sides of the chat is a list wrapper; a match inside another is a repeat.
+  const single = [...matched].filter(node => new Set(
+    [...matched].filter(other => other !== node && node.contains(other)).map(roleFromNode).filter(Boolean)
+  ).size < 2);
+  const nodes = single.filter(node => !single.some(other => other !== node && other.contains(node)));
+  if (!nodes.length) return [];
+  const images = collectPageImages(root).filter(img => !nodes.some(node => node.contains(img)));
+  const items = [...nodes, ...images]
+    .map(el => ({ el, loose: !nodes.includes(el) }))
+    .sort((a, b) => documentOrder(a.el, b.el));
+
+  const messages = [];
+  let waiting = [];
+  let textCount = 0;
+  // Pictures with no text of their own side become a message of their own.
+  const flush = list => {
+    for (const image of list) {
+      const last = messages[messages.length - 1];
+      if (last && image.turn && last.turn === image.turn) last.parts.push(image.text);
+      else messages.push({ role: image.role || 'assistant', turn: image.turn, parts: [image.text] });
+    }
+  };
+  for (const { el, loose } of items) {
+    const turn = el.closest?.(TURN) || null;
+    let role = roleFromNode(el);
+    if (loose) {
+      const image = { role, turn, text: imageMarkdown(imageSrc(el), el.alt) };
+      const last = messages[messages.length - 1];
+      if (last && (turn ? last.turn === turn : role && last.role === role)) last.parts.push(image.text);
+      else waiting.push(image);
+      continue;
+    }
     if (!role) {
-      const inner = node.querySelector('[data-message-author-role], [data-testid*="user-message"], .model-response-text');
+      const inner = el.querySelector('[data-message-author-role], [data-testid*="user-message"], .model-response-text');
       role = inner ? roleFromNode(inner) : null;
     }
     // Alternating heuristic for generic chats without role markers.
-    if (!role) role = raw.length % 2 === 0 ? 'user' : 'assistant';
-    const content = nodeToMarkdown(node).trim();
-    if (!content) continue;
-    raw.push({
-      id: node.getAttribute?.('data-message-id') || `dom-${raw.length}`,
-      role: role === 'human' ? 'user' : role === 'model' ? 'assistant' : role,
-      content: [{ type: 'text', text: content }]
-    });
+    if (!role) role = textCount % 2 === 0 ? 'user' : 'assistant';
+    const text = nodeToMarkdown(el).trim();
+    if (!text) continue;
+    textCount++;
+    const mine = [];
+    const others = [];
+    for (const image of waiting) {
+      if (image.turn && image.turn === turn) mine.push(image.text);
+      else if (image.turn || (image.role && image.role !== role)) others.push(image);
+      // No markers at all: uploads sit above the user's text, everything else follows a reply.
+      else if (image.role || role === 'user' || !messages.length) mine.push(image.text);
+      else messages[messages.length - 1].parts.push(image.text);
+    }
+    waiting = [];
+    flush(others);
+    messages.push({ id: el.getAttribute?.('data-message-id'), role, turn, parts: [...mine, text] });
   }
-  return normalizeMessages(raw);
+  flush(waiting);
+
+  return normalizeMessages(messages.map((message, i) => ({
+    id: message.id || `dom-${i}`,
+    role: message.role === 'human' ? 'user' : message.role === 'model' ? 'assistant' : message.role,
+    content: [{ type: 'text', text: [...new Set(message.parts)].join('\n\n') }]
+  })));
 }
 
 // ---- ChatGPT structured backend path (verified working against /c/ conversations) ----
@@ -1416,8 +1619,8 @@ function renderPart(part) {
   if (typeof part.text === 'string') return part.text;
   if (typeof part.code === 'string') return `\n\`\`\`${part.language || ''}\n${part.code}\n\`\`\`\n`;
   if (part.type === 'image' || part.image_url || part.asset_pointer) {
-    const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
-    return url ? `![Image](${url})` : '[Image attachment]';
+    const url = (typeof part.image_url === 'string' ? part.image_url : part.image_url?.url) || part.asset_pointer;
+    return url ? imageMarkdown(url, 'Image') : '[Image attachment]';
   }
   if (part.type === 'file' || part.filename) return `[Attachment: ${part.filename || part.name || 'File'}]`;
   if (typeof part.content === 'string') return part.content;
@@ -1500,6 +1703,152 @@ async function collectCurrentConversation() {
     method,
     warnings
   });
+}
+
+/* ===== site/images.js ===== */
+// Browser-side image loading: turns the image URLs in a conversation into real bytes.
+// Used by the userscript, which can reach cross-origin hosts through GM_xmlhttpRequest.
+
+
+function sniffImage(bytes) {
+  const ascii = (from, to) => String.fromCharCode(...bytes.subarray(from, to));
+  if (bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return { mime: 'image/png', ext: 'png' };
+  if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return { mime: 'image/jpeg', ext: 'jpg' };
+  if (ascii(0, 4) === 'GIF8') return { mime: 'image/gif', ext: 'gif' };
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return { mime: 'image/webp', ext: 'webp' };
+  if (ascii(4, 8) === 'ftyp' && /^avi[fs]$/.test(ascii(8, 12))) return { mime: 'image/avif', ext: 'avif' };
+  if (/^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(ascii(0, 200))) return { mime: 'image/svg+xml', ext: 'svg' };
+  return null;
+}
+
+function bytesToDataUrl(bytes, mime) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+function dataUrlBytes(url) {
+  const comma = url.indexOf(',');
+  const body = url.slice(comma + 1);
+  if (!/;base64$/i.test(url.slice(0, comma))) return new TextEncoder().encode(decodeURIComponent(body));
+  return Uint8Array.from(atob(body), ch => ch.charCodeAt(0));
+}
+
+async function fetchBytes(url, options) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(30000), ...options });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+// Tampermonkey's request is not bound by the page's CORS or content security policy.
+function extensionBytes(url) {
+  return new Promise((resolve, reject) => {
+    GM_xmlhttpRequest({
+      method: 'GET', url, responseType: 'arraybuffer', timeout: 30000,
+      onload: r => (r.status >= 200 && r.status < 300 && r.response
+        ? resolve(new Uint8Array(r.response)) : reject(new Error(`HTTP ${r.status}`))),
+      onerror: () => reject(new Error('request failed')),
+      ontimeout: () => reject(new Error('request timed out'))
+    });
+  });
+}
+
+const pageImage = test => Array.from(document.images).find(img => test(imageSrc(img)));
+
+// Last resort: copy the already-rendered picture. Fails for cross-origin images.
+async function renderedBytes(url) {
+  const img = pageImage(src => src === url);
+  if (!img?.naturalWidth) throw new Error('not rendered on the page');
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  canvas.getContext('2d').drawImage(img, 0, 0);
+  return dataUrlBytes(canvas.toDataURL('image/png'));
+}
+
+// ChatGPT's stored uploads and generated images are referenced by id, not by URL.
+async function assetUrls(pointer) {
+  const id = pointer.replace(/^[a-z-]+:\/\//i, '').split(/[?#]/)[0];
+  const urls = [];
+  const onPage = pageImage(src => src.includes(id));
+  if (onPage) urls.push(imageSrc(onPage));
+  const token = await getSessionToken();
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const route = getChatRoute();
+  const query = route?.type === 'conversation' ? `?conversation_id=${encodeURIComponent(route.id)}&inline=false` : '';
+  for (const endpoint of [`/backend-api/files/download/${encodeURIComponent(id)}${query}`,
+    `/backend-api/files/${encodeURIComponent(id)}/download`]) {
+    try {
+      const response = await fetch(endpoint, { credentials: 'same-origin', headers, signal: AbortSignal.timeout(20000) });
+      const link = response.ok && (await response.json()).download_url;
+      if (link) { urls.push(new URL(link, location.href).href); break; }
+    } catch {}
+  }
+  return urls;
+}
+
+// Google serves a resized preview; "=s0" asks for the original.
+function candidates(url) {
+  return /googleusercontent\.com\/.*=[swh]\d+[^/]*$/i.test(url) ? [url.replace(/=[^/=]*$/, '=s0'), url] : [url];
+}
+
+async function loadImage(url) {
+  let urls = [url];
+  if (/^(file-service|sediment):/i.test(url)) urls = await assetUrls(url);
+  let lastError = new Error('no download link');
+  for (const target of urls.flatMap(candidates)) {
+    const attempts = [];
+    if (/^data:/i.test(target)) attempts.push(async () => dataUrlBytes(target));
+    else {
+      if (/^https?:/i.test(target) && typeof GM_xmlhttpRequest === 'function') attempts.push(() => extensionBytes(target));
+      attempts.push(() => fetchBytes(target), () => renderedBytes(target));
+    }
+    for (const attempt of attempts) {
+      try {
+        const bytes = await attempt();
+        const type = sniffImage(bytes);
+        if (!type) throw new Error('not an image');
+        return { bytes, ...type, dataUrl: bytesToDataUrl(bytes, type.mime) };
+      } catch (error) { lastError = error; }
+    }
+  }
+  throw lastError;
+}
+
+async function loadImages(urls, onProgress = () => {}) {
+  const images = new Map();
+  const failed = [];
+  for (const [i, url] of urls.entries()) {
+    onProgress(i + 1, urls.length);
+    try { images.set(url, await loadImage(url)); }
+    catch (error) {
+      failed.push(url);
+      console.warn('[ChatVault] could not load image:', url.slice(0, 200), error.message);
+    }
+  }
+  return { images, failed };
+}
+
+// The PDF writer embeds JPEG only. Adds { jpeg, width, height } to each entry it can decode.
+async function addJpegData(images, maxSide = 1600) {
+  for (const image of images.values()) {
+    try {
+      const bitmap = await createImageBitmap(new Blob([image.bytes], { type: image.mime }));
+      const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      image.jpeg = dataUrlBytes(canvas.toDataURL('image/jpeg', 0.9));
+      image.width = canvas.width;
+      image.height = canvas.height;
+    } catch (error) {
+      console.warn('[ChatVault] could not convert an image for the PDF:', error.message);
+    }
+  }
 }
 
 /* ===== userscripts/chatvault-main.js ===== */
@@ -1729,12 +2078,13 @@ async function collectCurrentConversation() {
   const buttons = {};
   for (const [key, label] of [
     ['beautify', '✨ BEAUTIFY'], ['md', '↓ MD'], ['pdf', '↓ PDF'],
-    ['print', '🖨 PRINT'], ['html', '↓ HTML'], ['zip', '↓ ZIP']
+    ['print', '🖨 PRINT'], ['html', '↓ HTML'], ['zip', '↓ ZIP'], ['images', '🖼 IMAGES ONLY']
   ]) {
     const button = document.createElement('button');
     button.id = 'cv3-' + key;
     button.textContent = label;
-    if (key === 'zip') button.title = 'Markdown + PDF + HTML + JSON in one archive';
+    if (key === 'zip') button.title = 'Markdown + PDF + HTML + JSON + images in one archive';
+    if (key === 'images') button.title = 'Download just the pictures from this chat as a ZIP';
     buttons[key] = button;
     actions.appendChild(button);
   }
@@ -1937,49 +2287,95 @@ async function collectCurrentConversation() {
     status(`✓ Beautified archive saved — ${files.length} files, original preserved.`);
   }
 
+  const fetchImages = urls => loadImages(urls, (i, total) => status(`Fetching image ${i} of ${total}…`));
+  const missingNote = failed => failed.length ? ` ${failed.length} could not be downloaded.` : '';
+  const imageName = (i, image) => `image-${String(i + 1).padStart(3, '0')}.${image.ext}`;
+
+  async function exportImages() {
+    status('Looking for images…');
+    let urls = [];
+    try { urls = collectImageUrls(await collectCurrentConversation()); }
+    catch (error) { console.warn(PREFIX, 'conversation read failed, scanning the page instead:', error); }
+    const loaded = await fetchImages(urls);
+    // ChatGPT's stored data can miss or hide pictures that are visible on the page.
+    if (!urls.length || loaded.failed.length) {
+      const extra = collectPageImages(document).map(imageSrc).filter(url => !urls.includes(url));
+      for (const [url, image] of (await fetchImages(extra)).images) loaded.images.set(url, image);
+    }
+    const unique = [...new Map([...loaded.images.values()].map(image => [image.dataUrl, image])).values()];
+    if (!unique.length) {
+      throw new Error(loaded.failed.length
+        ? `Found ${loaded.failed.length} image(s) but none could be downloaded. See the console for details.`
+        : 'No images found. Scroll to the top of the chat so every message loads, then try again.');
+    }
+    const title = document.title.replace(/\s*[-|]\s*(ChatGPT|Claude|Gemini|Grok|DeepSeek).*$/i, '');
+    downloadBlob(makeZip(unique.map((image, i) => ({ name: imageName(i, image), data: image.bytes }))),
+      slugify(title) + '-images.zip');
+    status(`✓ ${unique.length} image(s) saved.${missingNote(loaded.failed)}`);
+  }
+
   async function run(format) {
     Object.values(buttons).forEach(b => { b.disabled = true; });
+    let printWindow = null;
     try {
       if (format === 'beautify') return await beautifyCurrent();
+      if (format === 'images') return await exportImages();
+      // Opened now, while the click still counts, so it is not blocked after images load.
+      if (format === 'print') {
+        printWindow = window.open('', '_blank');
+        if (!printWindow) throw new Error('Popup blocked. Allow popups for this site and try again.');
+      }
       status('Extracting conversation…');
       const conv = await collectCurrentConversation();
       const base = slugify(conv.title);
-      const markdown = renderMarkdown(conv);
 
       if (format === 'md') {
-        downloadBlob(new Blob(['\uFEFF', markdown], { type: 'text/markdown;charset=utf-8' }), base + '.md');
+        downloadBlob(new Blob(['\uFEFF', renderMarkdown(conv)], { type: 'text/markdown;charset=utf-8' }), base + '.md');
         return status(`✓ Markdown saved — ${conv.messages.length} messages.`);
       }
+
+      const { images, failed } = await fetchImages(collectImageUrls(conv));
+      const count = images.size ? `, ${images.size} image(s)` : '';
       if (format === 'html') {
-        downloadBlob(new Blob([renderHtml(conv)], { type: 'text/html;charset=utf-8' }), base + '.html');
-        return status('✓ HTML archive saved.');
+        downloadBlob(new Blob([renderHtml(conv, { images })], { type: 'text/html;charset=utf-8' }), base + '.html');
+        return status(`✓ HTML archive saved${count}.${missingNote(failed)}`);
       }
       if (format === 'print') {
-        openPrintWindow(renderHtml(conv, { print: true }));
-        return status('✓ Print dialog opened. Choose “Save as PDF”.');
+        openPrintWindow(renderHtml(conv, { print: true, images }), printWindow);
+        printWindow = null;
+        return status(`✓ Print dialog opened. Choose “Save as PDF”.${missingNote(failed)}`);
       }
 
       status('Building PDF…');
-      const pdf = makePdf(conv);
+      await addJpegData(images);
+      const pdf = makePdf(conv, { images });
       if (format === 'pdf') {
         downloadBlob(pdf, base + '.pdf');
-        return status(`✓ PDF saved — ${(pdf.size / 1024).toFixed(0)} KB.`);
+        return status(`✓ PDF saved — ${(pdf.size / 1024).toFixed(0)} KB${count}.${missingNote(failed)}`);
       }
 
       status('Building ZIP archive…');
+      const imagePaths = new Map();
+      const imageFiles = [...images].map(([url, image], i) => {
+        const name = 'images/' + imageName(i, image);
+        imagePaths.set(url, name);
+        return { name, data: image.bytes };
+      });
       const [pdfBytes, htmlBytes, jsonBytes] = await Promise.all([
         blobBytes(pdf),
-        blobBytes(new Blob([renderHtml(conv)], { type: 'text/html' })),
+        blobBytes(new Blob([renderHtml(conv, { images })], { type: 'text/html' })),
         blobBytes(new Blob([JSON.stringify(conv, null, 2)], { type: 'application/json' }))
       ]);
-      downloadBlob(await makeZip([
-        { name: base + '.md', data: markdown },
+      downloadBlob(makeZip([
+        { name: base + '.md', data: renderMarkdown(conv, { imagePaths }) },
         { name: base + '.pdf', data: pdfBytes },
         { name: base + '.html', data: htmlBytes },
-        { name: base + '.json', data: jsonBytes }
+        { name: base + '.json', data: jsonBytes },
+        ...imageFiles
       ]), base + '.zip');
-      status(`✓ ZIP saved with 4 files — ${conv.messages.length} messages.`);
+      status(`✓ ZIP saved — ${conv.messages.length} messages${count}.${missingNote(failed)}`);
     } catch (error) {
+      if (printWindow) printWindow.close();
       console.error(PREFIX, error);
       status(error.message || 'Export failed. Check the console.', true);
     } finally {
@@ -1988,5 +2384,5 @@ async function collectCurrentConversation() {
   }
 
   for (const [key, button] of Object.entries(buttons)) button.addEventListener('click', () => run(key));
-  console.log(PREFIX, 'v3 ready — BEAUTIFY / MD / PDF / PRINT / HTML / ZIP.');
+  console.log(PREFIX, 'v3 ready — BEAUTIFY / MD / PDF / PRINT / HTML / ZIP / IMAGES.');
 })();

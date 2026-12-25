@@ -224,12 +224,13 @@
   const buttons = {};
   for (const [key, label] of [
     ['beautify', '✨ BEAUTIFY'], ['md', '↓ MD'], ['pdf', '↓ PDF'],
-    ['print', '🖨 PRINT'], ['html', '↓ HTML'], ['zip', '↓ ZIP']
+    ['print', '🖨 PRINT'], ['html', '↓ HTML'], ['zip', '↓ ZIP'], ['images', '🖼 IMAGES ONLY']
   ]) {
     const button = document.createElement('button');
     button.id = 'cv3-' + key;
     button.textContent = label;
-    if (key === 'zip') button.title = 'Markdown + PDF + HTML + JSON in one archive';
+    if (key === 'zip') button.title = 'Markdown + PDF + HTML + JSON + images in one archive';
+    if (key === 'images') button.title = 'Download just the pictures from this chat as a ZIP';
     buttons[key] = button;
     actions.appendChild(button);
   }
@@ -432,49 +433,95 @@
     status(`✓ Beautified archive saved — ${files.length} files, original preserved.`);
   }
 
+  const fetchImages = urls => loadImages(urls, (i, total) => status(`Fetching image ${i} of ${total}…`));
+  const missingNote = failed => failed.length ? ` ${failed.length} could not be downloaded.` : '';
+  const imageName = (i, image) => `image-${String(i + 1).padStart(3, '0')}.${image.ext}`;
+
+  async function exportImages() {
+    status('Looking for images…');
+    let urls = [];
+    try { urls = collectImageUrls(await collectCurrentConversation()); }
+    catch (error) { console.warn(PREFIX, 'conversation read failed, scanning the page instead:', error); }
+    const loaded = await fetchImages(urls);
+    // ChatGPT's stored data can miss or hide pictures that are visible on the page.
+    if (!urls.length || loaded.failed.length) {
+      const extra = collectPageImages(document).map(imageSrc).filter(url => !urls.includes(url));
+      for (const [url, image] of (await fetchImages(extra)).images) loaded.images.set(url, image);
+    }
+    const unique = [...new Map([...loaded.images.values()].map(image => [image.dataUrl, image])).values()];
+    if (!unique.length) {
+      throw new Error(loaded.failed.length
+        ? `Found ${loaded.failed.length} image(s) but none could be downloaded. See the console for details.`
+        : 'No images found. Scroll to the top of the chat so every message loads, then try again.');
+    }
+    const title = document.title.replace(/\s*[-|]\s*(ChatGPT|Claude|Gemini|Grok|DeepSeek).*$/i, '');
+    downloadBlob(makeZip(unique.map((image, i) => ({ name: imageName(i, image), data: image.bytes }))),
+      slugify(title) + '-images.zip');
+    status(`✓ ${unique.length} image(s) saved.${missingNote(loaded.failed)}`);
+  }
+
   async function run(format) {
     Object.values(buttons).forEach(b => { b.disabled = true; });
+    let printWindow = null;
     try {
       if (format === 'beautify') return await beautifyCurrent();
+      if (format === 'images') return await exportImages();
+      // Opened now, while the click still counts, so it is not blocked after images load.
+      if (format === 'print') {
+        printWindow = window.open('', '_blank');
+        if (!printWindow) throw new Error('Popup blocked. Allow popups for this site and try again.');
+      }
       status('Extracting conversation…');
       const conv = await collectCurrentConversation();
       const base = slugify(conv.title);
-      const markdown = renderMarkdown(conv);
 
       if (format === 'md') {
-        downloadBlob(new Blob(['\uFEFF', markdown], { type: 'text/markdown;charset=utf-8' }), base + '.md');
+        downloadBlob(new Blob(['\uFEFF', renderMarkdown(conv)], { type: 'text/markdown;charset=utf-8' }), base + '.md');
         return status(`✓ Markdown saved — ${conv.messages.length} messages.`);
       }
+
+      const { images, failed } = await fetchImages(collectImageUrls(conv));
+      const count = images.size ? `, ${images.size} image(s)` : '';
       if (format === 'html') {
-        downloadBlob(new Blob([renderHtml(conv)], { type: 'text/html;charset=utf-8' }), base + '.html');
-        return status('✓ HTML archive saved.');
+        downloadBlob(new Blob([renderHtml(conv, { images })], { type: 'text/html;charset=utf-8' }), base + '.html');
+        return status(`✓ HTML archive saved${count}.${missingNote(failed)}`);
       }
       if (format === 'print') {
-        openPrintWindow(renderHtml(conv, { print: true }));
-        return status('✓ Print dialog opened. Choose “Save as PDF”.');
+        openPrintWindow(renderHtml(conv, { print: true, images }), printWindow);
+        printWindow = null;
+        return status(`✓ Print dialog opened. Choose “Save as PDF”.${missingNote(failed)}`);
       }
 
       status('Building PDF…');
-      const pdf = makePdf(conv);
+      await addJpegData(images);
+      const pdf = makePdf(conv, { images });
       if (format === 'pdf') {
         downloadBlob(pdf, base + '.pdf');
-        return status(`✓ PDF saved — ${(pdf.size / 1024).toFixed(0)} KB.`);
+        return status(`✓ PDF saved — ${(pdf.size / 1024).toFixed(0)} KB${count}.${missingNote(failed)}`);
       }
 
       status('Building ZIP archive…');
+      const imagePaths = new Map();
+      const imageFiles = [...images].map(([url, image], i) => {
+        const name = 'images/' + imageName(i, image);
+        imagePaths.set(url, name);
+        return { name, data: image.bytes };
+      });
       const [pdfBytes, htmlBytes, jsonBytes] = await Promise.all([
         blobBytes(pdf),
-        blobBytes(new Blob([renderHtml(conv)], { type: 'text/html' })),
+        blobBytes(new Blob([renderHtml(conv, { images })], { type: 'text/html' })),
         blobBytes(new Blob([JSON.stringify(conv, null, 2)], { type: 'application/json' }))
       ]);
-      downloadBlob(await makeZip([
-        { name: base + '.md', data: markdown },
+      downloadBlob(makeZip([
+        { name: base + '.md', data: renderMarkdown(conv, { imagePaths }) },
         { name: base + '.pdf', data: pdfBytes },
         { name: base + '.html', data: htmlBytes },
-        { name: base + '.json', data: jsonBytes }
+        { name: base + '.json', data: jsonBytes },
+        ...imageFiles
       ]), base + '.zip');
-      status(`✓ ZIP saved with 4 files — ${conv.messages.length} messages.`);
+      status(`✓ ZIP saved — ${conv.messages.length} messages${count}.${missingNote(failed)}`);
     } catch (error) {
+      if (printWindow) printWindow.close();
       console.error(PREFIX, error);
       status(error.message || 'Export failed. Check the console.', true);
     } finally {
@@ -483,5 +530,5 @@
   }
 
   for (const [key, button] of Object.entries(buttons)) button.addEventListener('click', () => run(key));
-  console.log(PREFIX, 'v3 ready — BEAUTIFY / MD / PDF / PRINT / HTML / ZIP.');
+  console.log(PREFIX, 'v3 ready — BEAUTIFY / MD / PDF / PRINT / HTML / ZIP / IMAGES.');
 })();

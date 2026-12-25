@@ -32,6 +32,43 @@ export function escapeHtml(value) {
   })[ch]);
 }
 
+export function imageMarkdown(url, alt) {
+  const label = String(alt || 'Image').replace(/[\[\]\r\n]+/g, ' ').trim() || 'Image';
+  const target = String(url || '').replace(/[ ()\r\n]/g, ch => '%' + ch.charCodeAt(0).toString(16).padStart(2, '0'));
+  return `![${label}](${target})`;
+}
+
+// Matches code (group 1, left untouched) or a Markdown image (alt, url).
+const IMAGE_OR_CODE = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)|!\[([^\]\n]*)\]\(([^()\s]+)\)/g;
+
+export function replaceImages(text, replacer) {
+  return String(text || '').replace(IMAGE_OR_CODE, (match, code, alt, url) => code ? match : replacer({ alt, url, match }));
+}
+
+export function splitImages(text) {
+  const source = String(text || '');
+  const segments = [];
+  let last = 0;
+  for (const found of source.matchAll(IMAGE_OR_CODE)) {
+    if (found[1]) continue;
+    if (found.index > last) segments.push({ type: 'text', text: source.slice(last, found.index) });
+    segments.push({ type: 'image', alt: found[2], url: found[3] });
+    last = found.index + found[0].length;
+  }
+  if (last < source.length) segments.push({ type: 'text', text: source.slice(last) });
+  return segments;
+}
+
+export function collectImageUrls(conv) {
+  const urls = new Set();
+  for (const message of conv?.messages || []) {
+    for (const segment of splitImages(messageToText(message))) {
+      if (segment.type === 'image') urls.add(segment.url);
+    }
+  }
+  return [...urls];
+}
+
 export function contentToText(block) {
   if (!block) return '';
   if (typeof block === 'string') return block;
@@ -39,7 +76,7 @@ export function contentToText(block) {
     case 'text': return String(block.text || '');
     case 'code': return '```' + (block.language || '') + '\n' + String(block.text || '') + '\n```';
     case 'math': return '$$\n' + String(block.text || '') + '\n$$';
-    case 'image': return block.url ? `![${block.alt || 'Image'}](${block.url})` : `[Image: ${block.alt || 'unavailable'}]`;
+    case 'image': return block.url ? imageMarkdown(block.url, block.alt) : `[Image: ${block.alt || 'unavailable'}]`;
     case 'file': return block.url ? `[${block.name || 'Attachment'}](${block.url})` : `[Attachment: ${block.name || 'file'}]`;
     case 'table': {
       const rows = Array.isArray(block.rows) ? block.rows : [];
@@ -183,7 +220,12 @@ export function roleLabel(role) {
   return { user: 'You', assistant: 'Assistant', system: 'System', tool: 'Tool' }[role] || role;
 }
 
-export function renderMarkdown(conv) {
+export function renderMarkdown(conv, { imagePaths } = {}) {
+  // Inline data and page-local URLs are unreadable in a text file, so they become a short marker.
+  const readable = text => replaceImages(text, ({ alt, url, match }) => {
+    if (imagePaths?.has(url)) return imageMarkdown(imagePaths.get(url), alt);
+    return /^(data|blob|file-service|sediment):/i.test(url) ? `[Image: ${alt || 'Image'}]` : match;
+  });
   const meta = [
     `# ${conv.title || 'Conversation'}`,
     '',
@@ -198,19 +240,28 @@ export function renderMarkdown(conv) {
     ''
   ];
   const body = (conv.messages || []).map((m, i) =>
-    `## ${i + 1}. ${roleLabel(m.role)}\n\n${timeLine(m)}${messageToText(m)}`
+    `## ${i + 1}. ${roleLabel(m.role)}\n\n${timeLine(m)}${readable(messageToText(m))}`
   ).join('\n\n---\n\n');
   return meta.join('\n') + body + '\n';
 }
 
-function renderMessageHtml(m, i) {
-  const body = messageToText(m).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
+function renderMessageHtml(m, i, images) {
+  const body = splitImages(messageToText(m)).map(segment => {
+    if (segment.type === 'text') {
+      return segment.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
+    }
+    const src = images?.get(segment.url)?.dataUrl ||
+      (/^(https?:|data:image\/)/i.test(segment.url) ? segment.url : '');
+    return src
+      ? `<img src="${escapeHtml(src)}" alt="${escapeHtml(segment.alt)}">`
+      : `[Image: ${escapeHtml(segment.alt || 'Image')} (not available)]`;
+  }).join('');
   return `<section class="message ${escapeHtml(m.role)}"><h2>${i + 1}. ${escapeHtml(roleLabel(m.role))}</h2>` +
     (m.timestamp ? `<p class="time">${escapeHtml(String(m.timestamp))}</p>` : '') +
     `<div class="body">${body}</div></section>`;
 }
 
-export function renderHtml(conv, { print = false } = {}) {
+export function renderHtml(conv, { print = false, images } = {}) {
   const warning = (conv.metadata?.warnings || []).length
     ? `<div class="warnings">${conv.metadata.warnings.map(w => `<p>⚠️ ${escapeHtml(w)}</p>`).join('')}</div>` : '';
   return `<!DOCTYPE html>
@@ -222,6 +273,7 @@ header{max-width:860px;margin:0 auto;padding:42px 24px 20px}h1{font-size:2rem;ma
 .meta{color:#5b7773;font-size:.85rem;line-height:1.7}.warnings{max-width:860px;margin:0 auto 20px;padding:12px 18px;background:#fff6e5;border-left:4px solid #e0a32b}
 main{max-width:860px;margin:0 auto;padding:0 24px 60px}.message{background:#fff;border:1px solid #d9e5e2;border-radius:12px;padding:20px 24px;margin:18px 0;break-inside:avoid}
 .message.user{background:#eff8f5;border-left:4px solid #14a98c}.message h2{font-size:1rem;margin:0 0 8px;color:#0f6c5c;text-transform:uppercase;letter-spacing:.06em}
+.body img{display:block;max-width:100%;max-height:920px;height:auto;margin:10px 0;break-inside:avoid}
 .time{font-size:.75rem;color:#7a918d;margin:0 0 12px}.body{white-space:normal;overflow-wrap:anywhere}
 header+main{border-top:1px solid #d9e5e2}@page{size:A4;margin:18mm}
 @media print{body{background:#fff}.message{box-shadow:none;border-color:#ccc}header{padding-top:0}}
@@ -229,7 +281,7 @@ header+main{border-top:1px solid #d9e5e2}@page{size:A4;margin:18mm}
 <header><h1>${escapeHtml(conv.title || 'Conversation')}</h1>
 <div class="meta">Source: ${escapeHtml(conv.source || 'local import')}<br>Exported: ${escapeHtml(conv.exportedAt || '')}<br>
 Platform: ${escapeHtml(conv.metadata?.platform || 'generic')} · Messages: ${conv.messages?.length || 0}</div></header>
-${warning}<main>${(conv.messages || []).map(renderMessageHtml).join('')}</main>
+${warning}<main>${(conv.messages || []).map((m, i) => renderMessageHtml(m, i, images)).join('')}</main>
 ${print ? '<script>window.addEventListener("load",()=>setTimeout(()=>window.print(),400));<\/script>' : ''}
 </body></html>`;
 }
@@ -315,9 +367,10 @@ export function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export function openPrintWindow(html) {
+// Pass a popup opened during the click when the HTML takes a while to build, or it gets blocked.
+export function openPrintWindow(html, popup) {
   if (typeof window === 'undefined') throw new Error('openPrintWindow requires a browser');
-  const popup = window.open('', '_blank');
+  popup = popup || window.open('', '_blank');
   if (!popup) throw new Error('Popup blocked. Allow popups for this site and try again.');
   popup.document.open();
   popup.document.write(html);

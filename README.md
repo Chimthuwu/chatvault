@@ -6,7 +6,7 @@
 
 **Your AI chats. Yours to keep.**
 
-One-click export for ChatGPT, Claude, Gemini, Grok, DeepSeek, Perplexity and Copilot — to Markdown, PDF, HTML and ZIP. No account, no API key, no external conversion service.
+One-click export for ChatGPT, Claude, Gemini, Grok, DeepSeek, Perplexity and Copilot — to Markdown, PDF, HTML, ZIP and images. No account, no API key, no external conversion service.
 
 [![Live demo](https://img.shields.io/badge/🌐-Live%20demo-00dca5?style=for-the-badge)](https://chatvault.nyan-anonymous-d45.workers.dev)
 [![Tests](https://img.shields.io/badge/tests-25%20passing-brightgreen?style=for-the-badge)](tests/)
@@ -42,11 +42,11 @@ Paste a public share URL, a platform JSON export, or a plain transcript (`You: �
 
 ### 2. Tampermonkey userscript
 
-Grab [`userscripts/chatvault.user.js`](userscripts/chatvault.user.js), create a new Tampermonkey script, paste the whole file, save, and refresh your chat tab. A small `BEAUTIFY / MD / PDF / PRINT / HTML / ZIP` toolbar appears in the corner. `BEAUTIFY` saves a ZIP with the original transcript, four presentation styles, the Intelligence Report, the editorial prompt and a PDF.
+Grab [`userscripts/chatvault.user.js`](userscripts/chatvault.user.js), create a new Tampermonkey script, paste the whole file, save, and refresh your chat tab. A small `BEAUTIFY / MD / PDF / PRINT / HTML / ZIP / IMAGES ONLY` toolbar appears in the corner. `BEAUTIFY` saves a ZIP with the original transcript, four presentation styles, the Intelligence Report, the editorial prompt and a PDF.
 
 For ChatGPT it first reads the structured backend conversation (the path that successfully exported a full 12-message thread), then falls back to rendered DOM. Every other platform uses layered DOM selectors plus a generic alternating-role fallback.
 
-> The userscript is generated — edit `site/core.js`, `site/archive.js`, `site/beautify.js`, `site/extract-browser.js` or `userscripts/chatvault-main.js`, then run `npm run build:userscript`. Never hand-edit the `.user.js` file.
+> The userscript is generated — edit `site/core.js`, `site/archive.js`, `site/beautify.js`, `site/extract-browser.js`, `site/images.js` or `userscripts/chatvault-main.js`, then run `npm run build:userscript`. Never hand-edit the `.user.js` file.
 
 ### 3. Hermes skill + CLI
 
@@ -141,7 +141,8 @@ npm run cli -- --help    # local conversion CLI
 
 - Server-side share retrieval is best-effort: platforms can block datacenter requests or render content purely client-side. When that happens, use paste-JSON mode or the userscript on the open chat.
 - DOM selectors follow current layouts; they are the first thing to break when a platform ships a redesign. The generic fallback reduces total failures but cannot guarantee perfect role detection.
-- The text PDF uses standard Helvetica with WinAnsi encoding: non-Latin characters are transliterated (`→` becomes `->`) and images are omitted. Use **Print-perfect** for full styling and Unicode.
+- The text PDF uses standard Helvetica with WinAnsi encoding: non-Latin characters are transliterated (`→` becomes `->`). Use **Print-perfect** for full styling and Unicode.
+- Images are embedded in PDF, HTML, print and ZIP exports by the userscript. **IMAGES ONLY** saves just the pictures. Only messages the site has loaded are exported, so scroll to the top of a long chat first. Tampermonkey may ask to allow a new download host; choose allow.
 - `/backend-api/*` on ChatGPT is an undocumented implementation detail, not a supported export API. It may change without notice.
 - No conversation content is logged or stored by the Worker; rate limiting is in-memory and per-isolate.
 

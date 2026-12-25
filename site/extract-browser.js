@@ -2,7 +2,7 @@
 // ChatGPT uses its structured backend response (the path that produced the first successful export).
 // Every other platform uses layered DOM selectors with a generic heuristic fallback.
 // ESM for the web app; the userscript build strips imports/exports and inlines this file.
-import { normalizeMessages, toConversation, messageToText } from './core.js';
+import { normalizeMessages, toConversation, messageToText, imageMarkdown } from './core.js';
 
 export const DOM_PLATFORMS = [
   {
@@ -41,12 +41,39 @@ export function detectPagePlatform() {
     { id: 'generic', label: 'Chat', selectors: ['article', '[role="article"]', '[data-testid*="message"]'] };
 }
 
+export function imageSrc(img) {
+  return img?.currentSrc || img?.src || img?.getAttribute?.('src') || '';
+}
+
+// True for pictures that belong to the conversation, false for avatars, favicons and UI icons.
+export function isContentImage(img) {
+  const src = imageSrc(img);
+  if (!src) return false;
+  const hint = `${img.getAttribute?.('class') || ''} ${img.getAttribute?.('data-test-id') || ''}`;
+  if (/avatar|favicon|icon|emoji|logo|profile/i.test(hint)) return false;
+  if (/favicon|googleusercontent\.com\/(a|ogw)\/|gstatic\.com\/.*\/(icons?|images\/branding)\//i.test(src)) return false;
+  const width = img.clientWidth || img.naturalWidth || img.width || 0;
+  const height = img.clientHeight || img.naturalHeight || img.height || 0;
+  return !(width && height && Math.max(width, height) < 48);
+}
+
+// Page chrome and the message composer: images in here are not part of the chat.
+const NOT_CHAT = 'nav, aside, header, footer, form, [role="navigation"], [role="banner"], [role="dialog"], [contenteditable="true"], bard-sidenav, input-area-v2, #cv3-toolbar';
+const TURN = 'user-query, model-response, [data-testid^="conversation-turn"], [data-message-author-role], article';
+
+export function collectPageImages(root = document) {
+  const scope = root.querySelector('main') || root.body || root;
+  return Array.from(scope.querySelectorAll('img')).filter(img => isContentImage(img) && !img.closest(NOT_CHAT));
+}
+
 export function nodeToMarkdown(node) {
   if (!node) return '';
   if (node.nodeType === 3) return String(node.textContent || '').replace(/\u00a0/g, ' ');
   if (node.nodeType !== 1) return '';
   const tag = node.tagName.toLowerCase();
-  if (['button', 'svg', 'script', 'style', 'textarea', 'input', 'nav', 'footer'].includes(tag)) return '';
+  // Chat sites wrap pictures in buttons, so keep a button's images and drop its labels.
+  if (tag === 'button') return Array.from(node.querySelectorAll('img')).map(nodeToMarkdown).join('');
+  if (['svg', 'script', 'style', 'textarea', 'input', 'nav', 'footer'].includes(tag)) return '';
   if (tag === 'br') return '\n';
   const children = () => Array.from(node.childNodes).map(nodeToMarkdown).join('');
   if (tag === 'pre') {
@@ -62,9 +89,10 @@ export function nodeToMarkdown(node) {
   if (tag === 'a') {
     const href = node.getAttribute('href');
     const label = children().trim();
+    if (label.startsWith('![')) return label;
     return href ? `[${label || href}](${href})` : label;
   }
-  if (tag === 'img') return `![${node.alt || 'Image'}](${node.src || ''})`;
+  if (tag === 'img') return isContentImage(node) ? `\n\n${imageMarkdown(imageSrc(node), node.alt)}\n\n` : '';
   if (tag === 'li') return '- ' + children().trim() + '\n';
   if (tag === 'ul' || tag === 'ol') return '\n' + children() + '\n';
   if (tag === 'blockquote') return '\n' + children().trim().split('\n').map(l => '> ' + l).join('\n') + '\n';
@@ -78,6 +106,11 @@ export function nodeToMarkdown(node) {
 function roleFromNode(node) {
   const direct = node.getAttribute?.('data-message-author-role') || node.getAttribute?.('data-role');
   if (direct) return direct.toLowerCase();
+  // Gemini and ChatGPT mark the whole turn, not every element inside it.
+  if (node.closest?.('user-query, [data-turn="user"]')) return 'user';
+  if (node.closest?.('model-response, [data-turn="assistant"]')) return 'assistant';
+  const owner = node.closest?.('[data-message-author-role]');
+  if (owner) return owner.getAttribute('data-message-author-role').toLowerCase();
   const aria = node.getAttribute?.('aria-label') || '';
   const match = aria.match(/message from (user|assistant|model|human)/i);
   if (match) return match[1].toLowerCase();
@@ -90,32 +123,74 @@ function roleFromNode(node) {
   return null;
 }
 
+const documentOrder = (a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1);
+
 export function extractFromDOM(root = document, platform = detectPagePlatform()) {
-  const nodes = [];
-  const seenNodes = new Set();
+  const matched = new Set();
   for (const selector of platform.selectors) {
-    for (const el of root.querySelectorAll(selector)) {
-      if (!seenNodes.has(el)) { seenNodes.add(el); nodes.push(el); }
-    }
+    for (const el of root.querySelectorAll(selector)) matched.add(el);
   }
-  const raw = [];
-  for (const node of nodes) {
-    let role = roleFromNode(node);
+  // A match holding both sides of the chat is a list wrapper; a match inside another is a repeat.
+  const single = [...matched].filter(node => new Set(
+    [...matched].filter(other => other !== node && node.contains(other)).map(roleFromNode).filter(Boolean)
+  ).size < 2);
+  const nodes = single.filter(node => !single.some(other => other !== node && other.contains(node)));
+  if (!nodes.length) return [];
+  const images = collectPageImages(root).filter(img => !nodes.some(node => node.contains(img)));
+  const items = [...nodes, ...images]
+    .map(el => ({ el, loose: !nodes.includes(el) }))
+    .sort((a, b) => documentOrder(a.el, b.el));
+
+  const messages = [];
+  let waiting = [];
+  let textCount = 0;
+  // Pictures with no text of their own side become a message of their own.
+  const flush = list => {
+    for (const image of list) {
+      const last = messages[messages.length - 1];
+      if (last && image.turn && last.turn === image.turn) last.parts.push(image.text);
+      else messages.push({ role: image.role || 'assistant', turn: image.turn, parts: [image.text] });
+    }
+  };
+  for (const { el, loose } of items) {
+    const turn = el.closest?.(TURN) || null;
+    let role = roleFromNode(el);
+    if (loose) {
+      const image = { role, turn, text: imageMarkdown(imageSrc(el), el.alt) };
+      const last = messages[messages.length - 1];
+      if (last && (turn ? last.turn === turn : role && last.role === role)) last.parts.push(image.text);
+      else waiting.push(image);
+      continue;
+    }
     if (!role) {
-      const inner = node.querySelector('[data-message-author-role], [data-testid*="user-message"], .model-response-text');
+      const inner = el.querySelector('[data-message-author-role], [data-testid*="user-message"], .model-response-text');
       role = inner ? roleFromNode(inner) : null;
     }
     // Alternating heuristic for generic chats without role markers.
-    if (!role) role = raw.length % 2 === 0 ? 'user' : 'assistant';
-    const content = nodeToMarkdown(node).trim();
-    if (!content) continue;
-    raw.push({
-      id: node.getAttribute?.('data-message-id') || `dom-${raw.length}`,
-      role: role === 'human' ? 'user' : role === 'model' ? 'assistant' : role,
-      content: [{ type: 'text', text: content }]
-    });
+    if (!role) role = textCount % 2 === 0 ? 'user' : 'assistant';
+    const text = nodeToMarkdown(el).trim();
+    if (!text) continue;
+    textCount++;
+    const mine = [];
+    const others = [];
+    for (const image of waiting) {
+      if (image.turn && image.turn === turn) mine.push(image.text);
+      else if (image.turn || (image.role && image.role !== role)) others.push(image);
+      // No markers at all: uploads sit above the user's text, everything else follows a reply.
+      else if (image.role || role === 'user' || !messages.length) mine.push(image.text);
+      else messages[messages.length - 1].parts.push(image.text);
+    }
+    waiting = [];
+    flush(others);
+    messages.push({ id: el.getAttribute?.('data-message-id'), role, turn, parts: [...mine, text] });
   }
-  return normalizeMessages(raw);
+  flush(waiting);
+
+  return normalizeMessages(messages.map((message, i) => ({
+    id: message.id || `dom-${i}`,
+    role: message.role === 'human' ? 'user' : message.role === 'model' ? 'assistant' : message.role,
+    content: [{ type: 'text', text: [...new Set(message.parts)].join('\n\n') }]
+  })));
 }
 
 // ---- ChatGPT structured backend path (verified working against /c/ conversations) ----
@@ -129,7 +204,7 @@ export function getChatRoute() {
   return null;
 }
 
-async function getSessionToken() {
+export async function getSessionToken() {
   try {
     const response = await fetch('/api/auth/session', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
     if (!response.ok) return null;
@@ -208,8 +283,8 @@ function renderPart(part) {
   if (typeof part.text === 'string') return part.text;
   if (typeof part.code === 'string') return `\n\`\`\`${part.language || ''}\n${part.code}\n\`\`\`\n`;
   if (part.type === 'image' || part.image_url || part.asset_pointer) {
-    const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
-    return url ? `![Image](${url})` : '[Image attachment]';
+    const url = (typeof part.image_url === 'string' ? part.image_url : part.image_url?.url) || part.asset_pointer;
+    return url ? imageMarkdown(url, 'Image') : '[Image attachment]';
   }
   if (part.type === 'file' || part.filename) return `[Attachment: ${part.filename || part.name || 'File'}]`;
   if (typeof part.content === 'string') return part.content;
