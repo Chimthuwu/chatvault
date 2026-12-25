@@ -4,8 +4,10 @@
 // ==UserScript==
 // @name         ChatVault — Export any LLM chat (MD / PDF / ZIP)
 // @namespace    https://github.com/Chimthuwu/chatvault
-// @version      3.3.0
-// @description  Export chats and return normalized JSON to ChatVault with a same-tab round trip.
+// @version      3.6.4
+// @updateURL    https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
+// @downloadURL  https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
+// @description  Vertical ChatVault sidebar with agent handoff, ChatGPT archive and beautify, exports, and automatic continuation retrieval.
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
@@ -23,7 +25,6 @@
 // @match        https://www.bing.com/chat/*
 // @match        https://chat-vault.pages.dev/*
 // @match        https://*.chat-vault.pages.dev/*
-// @match        https://chatvault.nyan-anonymous-d45.workers.dev/*
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
@@ -159,6 +160,25 @@ function toConversation({ id = 'conversation', title = 'Conversation', source = 
   };
 }
 
+
+/**
+ * Normalize ChatGPT continuation suffixes for safe same-title grouping.
+ * Only a trailing numeric copy suffix is removed; unrelated title differences remain.
+ */
+function normalizeConversationTitle(title = '') {
+  return String(title || '')
+    .normalize('NFKC')
+    .replace(/\s+\(\d+\)\s*$/, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLocaleLowerCase();
+}
+
+function continuationTitlesMatch(a, b) {
+  const left = normalizeConversationTitle(a);
+  const right = normalizeConversationTitle(b);
+  return !!left && left === right;
+}
 
 /**
  * Detect ChatGPT's explicit "Continued from [title](.../c/<id>)" marker.
@@ -854,94 +874,228 @@ function beautifyConversation(conv, options = {}) {
 }
 
 
-const PROPOSED_RE = /\b(propose|proposed|suggest|suggested|could|might|maybe|consider|option|idea|would be nice|possibly)\b/i;
+const PROPOSED_RE = /\b(propose|proposed|suggest|suggested|could|might|maybe|consider|option|idea|would be nice|possibly|recommend(?:ation)?|i(?:'|’)d (?:recommend|suggest|introduce|improve|add|use|keep|focus)|i would (?:recommend|suggest|introduce|improve|add|use|keep|focus))\b/i;
 const CONSTRAINT_RE = /\b(must|must not|never|only|requires?|requirement|constraint|keep|preserve|avoid|do not|don't|cannot|can't)\b/i;
 const STATUS_RE = /\b(already|currently|implemented|working|completed|done|built|deployed|verified|tested|existing|supports?)\b/i;
 const QUESTION_RE = /\?|\b(unknown|unclear|not sure|needs? confirmation|open question|pending|blocked|TODO|TBD|not decided|not yet)\b/i;
+const HANDOFF_DECISION_RE = /\b(decided|agreed|chose|approved|rejected|dropped|we will|going with|final choice)\b/i;
+const USER_IDEA_RE = /\b(?:would be cool|it(?:'|’)d be cool|would be nice|would love|maybe|might be worth|could be (?:cool|useful|interesting)|would be great|it would be (?:great|nice|cool|interesting)|it'd be (?:great|nice|interesting))\b/i;
+const USER_ACTION_RE = /\b(?:please|can you|could you|would you|how (?:else )?can we|i want|i'd like|we need|need to|let's|help me|show me|give me|make|build|create|add|fix|update|improve|change|remove|replace|redesign|implement|inspect|review|test|verify|write|draft|continue with|could be improved|needs? (?:some )?improvement|would benefit from|go right ahead|go ahead|do (?:your|ur) thing|carry on|proceed)\b/i;
 
-function extractHandoffLines(text) {
-  let section = 'Conversation';
-  let inCodeFence = false;
-  const buckets = { context: [], decisions: [], proposed: [], constraints: [], status: [], open: [], actions: [] };
-  const seen = new Set();
-  const add = (key, value, source) => {
-    const clean = stripMd(value).replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/, '').replace(/\s+/g, ' ').trim();
-    if (clean.length < 8 || clean.length > 420) return;
-    const id = key + ':' + clean.toLowerCase();
-    if (seen.has(id)) return;
-    seen.add(id);
-    buckets[key].push({ value: clean, source });
-  };
-  for (const [index, raw] of String(text).split('\n').entries()) {
-    const heading = raw.match(/^#{1,3}\s+(.+)$/);
-    if (heading) { section = stripMd(heading[1]); continue; }
-    if (!raw.trim()) continue;
-    const trimmed = raw.trim();
-    if (trimmed.startsWith(String.fromCharCode(96).repeat(3)) || trimmed.startsWith('~~~')) { inCodeFence = !inCodeFence; continue; }
-    if (inCodeFence || /^\s*>\s?/.test(raw)) continue;
-    const line = raw.trim();
-    const source = section === 'Conversation' ? 'line ' + (index + 1) : section;
-    if (buckets.context.length < 3 && line.length > 15) add('context', line, source);
-    if (DECISION_RE.test(line) && !PROPOSED_RE.test(line)) add('decisions', line, source);
-    if (PROPOSED_RE.test(line)) add('proposed', line, source);
-    if (CONSTRAINT_RE.test(line)) add('constraints', line, source);
-    if (STATUS_RE.test(line)) add('status', line, source);
-    if (QUESTION_RE.test(line) || /\b(waiting for|depends on|if we|unless)\b/i.test(line)) add('open', line, source);
-    if (/^(?:next(?: step)?s?:|todo:|then\b|implement\b|add\b|fix\b|update\b|build\b|create\b|test\b|verify\b|wire\b|remove\b|replace\b)/i.test(line) || /\b(next step|action item|follow[- ]?up)\b/i.test(line)) add('actions', line, source);
+function handoffExcerpt(value, limit = 420) {
+  const clean = stripMd(value).replace(/\s+/g, ' ').trim();
+  return clean.length <= limit ? clean : clean.slice(0, limit - 1).trimEnd() + '…';
+}
+
+// Screenshots and terminal transcripts are often pasted as text alongside the
+// actual request. Keep the human sentence, but don't classify the UI as intent.
+function looksLikeTerminalUi(value) {
+  return /(?:Volley OS\s*[›>]|\bPaused\b|\bMilestone\s+\d+\s+of\s+\d+|[─━│┃]{3,}|[●○]{2,}|\b(?:Writer|Builder|Reviewer)\s+\d{1,2}:\d{2})/iu.test(value);
+}
+
+function isHandoffNoiseLine(line) {
+  if (/^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer|math)\b/i.test(line)) return true;
+  if (/^(?:Volley OS\s*[›>]|Paused\b|Next:|Milestone\s+\d+\s+of\s+\d+|[●○◉◌┃│┌└╭╰─━]{2,})/u.test(line)) return true;
+  if (/^[│┃]/u.test(line) || /[─━]{8,}/u.test(line)) return true;
+  if (line.length > 180 && /(?:\s{3,}|[─━│┃●○])/u.test(line)) return true;
+  return false;
+}
+
+function cleanHandoffIntentText(value) {
+  const kept = [];
+  let inFence = false;
+  for (const raw of String(value || '').split('\n')) {
+    let line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith(String.fromCharCode(96).repeat(3)) || line.startsWith('~~~')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+    // A short request followed by a colon and a recognizable terminal dump is
+    // the user's instruction; the remainder is display content, not a prompt.
+    const colon = line.indexOf(':');
+    if (colon > 0 && colon < 180 && looksLikeTerminalUi(line.slice(colon + 1))) {
+      const prefix = line.slice(0, colon).trim();
+      if (USER_ACTION_RE.test(prefix) || /\bmy\s+.+\s+(?:could|needs? to)\b/i.test(prefix)) {
+        line = prefix;
+      }
+    }
+    if (isHandoffNoiseLine(line)) continue;
+    if (/<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
+    kept.push(line);
   }
-  return buckets;
+  return kept.join('\n').replace(/[ \t]+/g, ' ').trim();
+}
+
+function parseHandoffTranscript(text) {
+  const messages = [];
+  let current = null;
+  let inFence = false;
+  const flush = () => {
+    if (!current) return;
+    const body = current.lines.join('\n').replace(/^\s*<time>[^<]*<\/time>\s*/i, '').trim();
+    if (body) messages.push({ role: current.role, content: [{ type: 'text', text: body }] });
+    current = null;
+  };
+  for (const line of String(text || '').split('\n')) {
+    if (line.startsWith(String.fromCharCode(96).repeat(3)) || /^\s*~{3,}/.test(line)) {
+      inFence = !inFence;
+      if (current) current.lines.push(line);
+      continue;
+    }
+    const heading = !inFence && line.match(/^##\s+\d+\.\s+(You|User|Human|Assistant|AI)\s*$/i);
+    if (heading) {
+      flush();
+      const label = heading[1].toLowerCase();
+      current = { role: ['you', 'user', 'human'].includes(label) ? 'user' : 'assistant', lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  flush();
+  return messages;
+}
+
+function deriveHandoffTitle(latestRequest, fallback = 'Conversation handoff') {
+  const request = stripMd(latestRequest).replace(/\s+/g, ' ').trim();
+  if (!request) return fallback;
+  const parts = request.split(/(?<=[.!?])\s+/).map(part => part.trim()).filter(Boolean);
+  const broadQuestion = /^(?:how else|what else|any ideas|what do you think|can we brainstorm|could we brainstorm|any suggestions)\b/i;
+  let candidate = parts.find(part => part.length > 18 && !broadQuestion.test(part)) || parts[0] || request;
+  candidate = candidate.replace(/^(?:please\s+|can you\s+|could you\s+|would you\s+|help me\s+)/i, '').replace(/[.!?]+$/, '').trim();
+  if (!candidate) candidate = request;
+  const title = handoffExcerpt(candidate, 88);
+  return title.charAt(0).toLocaleUpperCase() + title.slice(1);
 }
 
 function buildAgentHandoff(input, titleHint = '') {
-  const text = typeof input === 'string' ? input : renderMarkdown(input);
-  const title = titleHint || (typeof input === 'string'
+  const isConversation = input && typeof input === 'object' && Array.isArray(input.messages);
+  const text = typeof input === 'string' ? input : renderMarkdown(input || {});
+  const messages = isConversation ? input.messages : parseHandoffTranscript(text);
+  const userMessages = messages.map((message, index) => ({ message, index: index + 1 }))
+    .filter(({ message }) => message?.role === 'user' && messageToText(message).trim());
+  const actionableUsers = userMessages.filter(({ message }) => {
+    const cleaned = cleanHandoffIntentText(messageToText(message));
+    return cleaned && (USER_ACTION_RE.test(cleaned) || USER_IDEA_RE.test(cleaned));
+  });
+  // A later bare repository/file link is supporting material, not a replacement
+  // for the user's actual task request.
+  const latestUser = actionableUsers.at(-1) || userMessages.at(-1);
+  const latestRequest = latestUser ? cleanHandoffIntentText(messageToText(latestUser.message)) || messageToText(latestUser.message).trim() : '';
+  const fallbackTitle = titleHint || (typeof input === 'string'
     ? (text.match(/^#\s+(.+)$/m)?.[1] || 'Conversation handoff')
-    : (input.title || 'Conversation handoff'));
-  const buckets = extractHandoffLines(text);
-  const render = (heading, items) => {
-    const lines = items.slice(0, 10).map(item => '- ' + item.value + ' _(source: ' + item.source + ')_');
-    return '## ' + heading + '\n\n' + (lines.length ? lines.join('\n') : '_No explicit items detected. Check the source transcript before assuming none exist._') + '\n';
+    : (input?.title || 'Conversation handoff'));
+  const title = titleHint || deriveHandoffTitle(latestRequest, fallbackTitle);
+  const buckets = { decisions: [], constraints: [], ideas: [], proposals: [], progress: [], open: [], actions: [] };
+  const seen = new Set();
+  const add = (bucket, line, number, role, limit = 420) => {
+    const value = handoffExcerpt(line, limit);
+    const key = bucket + ':' + value.toLowerCase();
+    if (value.length < 8 || seen.has(key)) return;
+    seen.add(key);
+    buckets[bucket].push({ value, source: 'message ' + number + ' (' + role + ')' });
   };
-  const files = [...new Set(text.match(FILE_RE) || [])];
-  const repos = [...new Set(text.match(REPO_RE) || [])];
+
+  for (const entry of messages.map((message, index) => ({ message, index: index + 1 }))) {
+    const role = entry.message?.role || 'unknown';
+    if (role !== 'user' && role !== 'assistant') continue;
+    const body = messageToText(entry.message).trim();
+    if (!body) continue;
+    const intentLines = [];
+    let inFence = false;
+    for (const raw of body.split('\n')) {
+      const line = raw.trim();
+      if (line.startsWith(String.fromCharCode(96).repeat(3)) || line.startsWith('~~~')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence || !line || line.startsWith('>') || /^#{1,6}\s/.test(line)) continue;
+      if (isHandoffNoiseLine(line) || /^\s*<\/?(?:box|row|col|grid|badge|text|title|caption|icon|divider|list|flow|pressable|spacer)\b/i.test(line)) continue;
+      intentLines.push(line);
+    }
+    const cleanedUserText = role === 'user' ? cleanHandoffIntentText(body) : '';
+    const classifiedLines = role === 'user' ? cleanedUserText.split('\n').filter(Boolean) : intentLines;
+    for (const line of classifiedLines) {
+      if (role === 'user' && HANDOFF_DECISION_RE.test(line) && !PROPOSED_RE.test(line)) add('decisions', line, entry.index, role);
+      if (role === 'user' && CONSTRAINT_RE.test(line)) add('constraints', line, entry.index, role);
+      if (role === 'assistant' && PROPOSED_RE.test(line)) add('proposals', line, entry.index, role);
+      if (STATUS_RE.test(line)) add('progress', line, entry.index, role);
+      if (QUESTION_RE.test(line) || /\b(waiting for|depends on|if we|unless)\b/i.test(line)) add('open', line, entry.index, role);
+    }
+    const classifiedBody = (role === 'user' ? classifiedLines : intentLines).join(' ').trim();
+    if (role === 'user' && classifiedBody) {
+      if (USER_IDEA_RE.test(classifiedBody)) add('ideas', classifiedBody, entry.index, role, 1400);
+      if (USER_ACTION_RE.test(classifiedBody)) add('actions', classifiedBody, entry.index, role, 1400);
+    }
+  }
+
+  const render = (heading, items, emptyNote) => {
+    const lines = items.slice(-12).map(item => '- ' + item.value + ' _(source: ' + item.source + ')_');
+    return '## ' + heading + '\n\n' + (lines.length ? lines.join('\n') : (emptyNote || '_No explicit items detected. Check the transcript before assuming none exist._')) + '\n';
+  };
+  const files = [...new Set(text.match(FILE_RE) || [])]
+    .filter(value => !/(?:^|\/)(?:mnt\/data|tmp|temp|src_extracted|extracted)(?:\/|$)/i.test(value) && !/^sandbox:/i.test(value))
+    .slice(0, 40);
+  const repos = [...new Set(text.match(REPO_RE) || [])].slice(0, 20);
+  const firstRequest = userMessages[0] ? handoffExcerpt(cleanHandoffIntentText(messageToText(userMessages[0].message)) || messageToText(userMessages[0].message), 1200) : '';
+  const latestText = latestRequest.length > 3500 ? latestRequest.slice(0, 3500).trimEnd() + '\n\n[Latest request truncated; consult the full transcript.]' : latestRequest;
+  const metadata = isConversation ? input.metadata || {} : {};
+
   return [
     '# Agent Handoff — ' + stripMd(title),
     '',
-    '> Generated locally by ChatVault using extractive rules. This is a briefing aid, not an authoritative interpretation.',
-    '> Verify every item against the source transcript. The generator does not infer implementation status or resolve contradictions.',
+    '> Generated locally by ChatVault using deterministic extractive rules. This is a briefing aid, not a live project-state report.',
+    '> Extracted statements retain speaker attribution. Assistant proposals are not user approval; progress claims are not proof of implementation.',
     '',
-    '## Objective & context',
+    '## Read this first',
     '',
-    buckets.context.length ? buckets.context.map(item => '- ' + item.value + ' _(source: ' + item.source + ')_').join('\\n') : 'No concise objective could be extracted automatically. Read the source conversation to establish the actual task and scope.',
+    latestText || '_No user request was available. Read the transcript to establish the task._',
     '',
-    render('Confirmed decisions (explicit language)', buckets.decisions),
-    render('Requirements & constraints (detected wording)', buckets.constraints),
-    render('Current state / progress (detected wording)', buckets.status),
-    render('Proposals & ideas (not automatically approved)', buckets.proposed),
-    render('Open questions, dependencies & blockers', buckets.open),
-    render('Potential next actions (extracted, not prioritised)', buckets.actions),
+    '## Objective & original context',
+    '',
+    firstRequest || '_No opening user request was available._',
+    '',
+    '## Conversation metadata',
+    '',
+    '- **Conversation title:** ' + (isConversation ? input.title || 'Not supplied' : fallbackTitle),
+    '- **Platform:** ' + (metadata.platform || 'Unknown'),
+    '- **Extraction method:** ' + (metadata.extractionMethod || 'Unknown'),
+    '- **Messages captured:** ' + (messages.length || 'Unknown'),
+    '- **Source:** ' + (isConversation ? input.source || 'Not supplied' : 'See transcript metadata'),
+    '- **Export generated:** ' + (isConversation ? input.exportedAt || 'Not supplied' : 'Not supplied'),
+    '',
+    render('User decisions (explicit wording only)', buckets.decisions),
+    render('User requirements & constraints', buckets.constraints),
+    render('User feature ideas (not automatically approved)', buckets.ideas),
+    render('Assistant proposals (not automatically approved)', buckets.proposals),
+    render('Progress statements (claims; verify in repository)', buckets.progress),
+    render('Open questions, blockers & dependencies', buckets.open),
+    render('User action requests (chronological; not prioritised)', buckets.actions),
     '## Relevant files & repositories',
     '',
-    files.length || repos.length
-      ? [...files.map(file => '- ' + file), ...repos.map(repo => '- ' + repo)].join('\n')
-      : '_No file paths or repository URLs detected._',
+    files.length || repos.length ? [...files, ...repos].map(value => '- ' + value).join('\n') : '_No file paths or repository URLs detected._',
     '',
-    '## Agent instructions',
+    '## Receiving-agent instructions',
     '',
-    '- Read the relevant source conversation sections before making changes; use the full cleaned transcript when context or exact wording matters.',
-    '- Inspect the current repository state and existing documentation before editing. Do not assume this handoff describes the latest code.',
-    '- Preserve existing user changes. Do not reset, clean, overwrite, or discard unrelated work.',
-    '- Treat proposals as unapproved unless the conversation explicitly confirms them.',
-    '- Do not invent missing requirements, file paths, implementation status, or acceptance criteria. Ask only when a consequential ambiguity blocks safe progress.',
-    '- Make the smallest coherent change, run focused tests, then report what changed, what was actually verified, and what remains unverified.',
+    '1. Treat the latest user request above as the immediate task, while preserving earlier requirements that have not been superseded.',
+    '2. Read the transcript when exact wording, chronology, code, attachments, or conflicting statements matter.',
+    '3. Inspect the current repository, branch, working tree, and documentation before editing. This handoff is not a live repository snapshot.',
+    '4. Treat progress statements as unverified claims until checked. Words such as “working”, “tested”, “deployed”, and “verified” are not evidence by themselves.',
+    '5. Treat assistant proposals and user feature ideas as suggestions unless the user explicitly accepts them.',
+    '6. Preserve user changes and working state. Avoid destructive resets, broad cleanup, unrelated refactors, and repeating completed work.',
+    '7. Continue directly where tools permit. Make reversible decisions autonomously; ask only when a consequential ambiguity blocks safe progress.',
+    '8. Run focused tests and report exact changes, commands and results, verified behaviour, and remaining uncertainty.',
     '',
     '## Acceptance criteria',
     '',
-    '_Not inferred. Derive these from explicit requirements in the source conversation and confirm any missing or conflicting criteria before declaring the task complete._',
+    '_Derive testable criteria from the user requests and constraints above. Do not treat assistant proposals as requirements or claim completion for untested behaviour._',
     '',
-    '## Source of truth',
+    '## Source of truth & limitations',
     '',
-    'Attach or provide the matching clean.md (or original transcript) alongside this handoff when the agent needs full chronology, exact examples, code snippets, or disputed context.',
+    '- The full transcript below is the source record.',
+    '- This brief does not establish current code state, resolve contradictions, interpret images/attachments, or prove tests and deployments.',
+    '- Inspect linked repositories and confirm important attachments are available before relying on them.',
     ''
   ].join('\n');
 }
@@ -1357,9 +1511,11 @@ async function collectCurrentConversation() {
   window.__chatVaultV3Loaded = true;
   const host = location.hostname.toLowerCase();
   const isChatVaultOrigin = location.hostname === 'chat-vault.pages.dev' ||
-    location.hostname.endsWith('.chat-vault.pages.dev') ||
-    location.hostname === 'chatvault.nyan-anonymous-d45.workers.dev';
+    location.hostname.endsWith('.chat-vault.pages.dev');
   const REQUEST_KEY = 'chatvault:browser-extract-request';
+  const isExtractionTarget = (target, platform) =>
+    platform.share.test(target.pathname) ||
+    (platform.id === 'chatgpt' && /^\/c\/[A-Za-z0-9_-]+\/?$/.test(target.pathname));
   const RESULT_KEY = 'chatvault:browser-extract-result';
 
   // ChatVault tab: queue extraction, then receive the result after same-tab return.
@@ -1393,7 +1549,7 @@ async function collectCurrentConversation() {
       const platform = platformForHost(target.hostname);
       if (target.protocol !== 'https:' || target.username || target.password ||
           (target.port && target.port !== '443') || !platform ||
-          !platform.share.test(target.pathname) || returnTarget.origin !== location.origin ||
+          !isExtractionTarget(target, platform) || returnTarget.origin !== location.origin ||
           new URLSearchParams(returnTarget.hash.slice(1)).get('cv-return') !== request.token) return;
       try {
         await Promise.resolve(GM_setValue(REQUEST_KEY, {
@@ -1424,8 +1580,7 @@ async function collectCurrentConversation() {
       let target, returnTarget;
       try { target = new URL(request.url); returnTarget = new URL(request.returnUrl); } catch { return; }
       const allowedReturnHost = returnTarget.hostname === 'chat-vault.pages.dev' ||
-        returnTarget.hostname.endsWith('.chat-vault.pages.dev') ||
-        returnTarget.hostname === 'chatvault.nyan-anonymous-d45.workers.dev';
+        returnTarget.hostname.endsWith('.chat-vault.pages.dev');
       const requestedPlatform = platformForHost(target.hostname);
       const pagePlatform = detectPagePlatform();
       const requestedId = target.pathname.split('/').filter(Boolean).pop();
@@ -1433,7 +1588,7 @@ async function collectCurrentConversation() {
       if (!allowedReturnHost || returnTarget.protocol !== 'https:' ||
           new URLSearchParams(returnTarget.hash.slice(1)).get('cv-return') !== request.token ||
           !requestedPlatform || requestedPlatform.id !== pagePlatform.id ||
-          !requestedPlatform.share.test(target.pathname) || !requestedId || requestedId !== pageId) return;
+          !isExtractionTarget(target, requestedPlatform) || !requestedId || requestedId !== pageId) return;
 
       processingRequests.add(request.token);
       let result;
@@ -1485,40 +1640,89 @@ async function collectCurrentConversation() {
   style.id = 'chatvault-style';
   style.textContent = `
     #cv3-toolbar {
-      position: fixed; right: 20px; bottom: 20px; z-index: 2147483000;
-      display: flex; gap: 6px; padding: 7px; border-radius: 13px;
-      background: #101c1b; border: 1px solid #28544c; box-shadow: 0 8px 30px #0009;
-      font-family: system-ui, sans-serif;
+      position: fixed; top: 50%; right: 8px; transform: translateY(-50%);
+      z-index: 2147483000; display: flex; flex-direction: column; align-items: stretch;
+      gap: 7px; width: 176px; max-height: min(82vh, 680px); overflow: hidden;
+      padding: 7px; border-radius: 15px;
+      background: linear-gradient(145deg, rgba(19,48,43,.98), rgba(11,24,29,.97) 58%, rgba(30,25,49,.96));
+      border: 1px solid rgba(73,220,181,.48);
+      box-shadow: 0 12px 38px #000a, 0 0 22px rgba(0,220,165,.10), inset 0 1px rgba(255,255,255,.08);
+      font-family: system-ui, sans-serif; backdrop-filter: blur(16px);
+      transition: width .24s ease, padding .24s ease, border-radius .24s ease, box-shadow .24s ease;
     }
+    #cv3-toolbar:hover { box-shadow: 0 14px 42px #000b, 0 0 28px rgba(0,220,165,.18), inset 0 1px rgba(255,255,255,.1); }
+    #cv3-toggle {
+      width: 100%; min-height: 38px; padding: 8px 9px; border-radius: 10px;
+      border: 1px solid rgba(91,255,208,.72); background: linear-gradient(115deg, #12624f, #16866d 55%, #155d70);
+      color: #d4fff2; font: 850 12px system-ui, sans-serif; cursor: pointer; white-space: nowrap;
+      box-shadow: inset 0 1px rgba(255,255,255,.18), 0 3px 12px rgba(0,220,165,.16);
+      transition: transform .18s ease, filter .18s ease, box-shadow .18s ease, border-color .18s ease;
+    }
+    #cv3-toggle:hover { transform: translateY(-2px); filter: brightness(1.18) saturate(1.12); border-color: #b4ffe9; box-shadow: 0 6px 18px rgba(0,220,165,.25), inset 0 1px rgba(255,255,255,.24); }
+    #cv3-toggle:active { transform: translateY(0) scale(.98); }
+    #cv3-actions { display:flex; flex-direction:column; flex-wrap:nowrap; gap:6px; width:100%; min-height:0; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:#4a9b83 transparent; }
+    #cv3-toolbar.cv3-collapsed #cv3-actions { display:none; }
+    #cv3-toolbar.cv3-collapsed { width:58px; padding:5px; border-radius:14px; background:linear-gradient(145deg,rgba(19,48,43,.98),rgba(22,35,47,.97)); }
+    #cv3-toolbar.cv3-collapsed #cv3-toggle { min-height:42px; padding:7px 3px; font-size:13px; }
     #cv3-toolbar button {
-      padding: 10px 13px; border-radius: 8px; border: 1px solid #316b5c;
-      background: #183b33; color: #70ffcf; font: 700 12px system-ui, sans-serif;
-      cursor: pointer; white-space: nowrap;
+      position:relative; isolation:isolate; flex:0 0 auto; width:100%; min-height:36px; padding:8px 9px;
+      border-radius:9px; border:1px solid rgba(87,173,148,.45); background:linear-gradient(115deg,rgba(25,74,62,.98),rgba(21,58,61,.98));
+      color:#a7ffe0; font:750 11px/1.4 system-ui,sans-serif; cursor:pointer; text-align:left; white-space:normal; overflow-wrap:anywhere;
+      box-shadow:inset 0 1px rgba(255,255,255,.07),0 2px 7px rgba(0,0,0,.16);
+      transition:transform .17s ease,background .2s ease,border-color .2s ease,color .2s ease,box-shadow .2s ease,filter .2s ease;
     }
-    #cv3-toolbar button:hover { background: #235548; }
-    #cv3-toolbar button:disabled { opacity: .5; cursor: wait; }
-    #cv3-toolbar #cv3-zip { background: #125747; border-color: #00dca5; }
-    #cv3-toolbar #cv3-beautify { background: #3b2a63; border-color: #b39cff; color: #e2d6ff; }
-    #cv3-status {
-      position: fixed; right: 20px; bottom: 76px; z-index: 2147483000;
-      max-width: 380px; padding: 11px 15px; border-radius: 9px;
-      background: #111a1a; border: 1px solid #28544c; color: #9fffd9;
-      font: 13px/1.5 system-ui, sans-serif; box-shadow: 0 8px 30px #0009;
-      display: none; overflow-wrap: anywhere;
+    #cv3-toolbar button:hover:not(:disabled) { transform:translateX(-3px); filter:brightness(1.15) saturate(1.12); border-color:rgba(148,255,219,.9); color:#effff9; box-shadow:0 5px 16px rgba(0,0,0,.24),0 0 13px rgba(0,220,165,.14),inset 0 1px rgba(255,255,255,.14); }
+    #cv3-toolbar button:active:not(:disabled) { transform:translateX(-1px) scale(.99); }
+    #cv3-toolbar button:focus-visible { outline:2px solid #b8ffe9; outline-offset:2px; }
+    #cv3-toolbar button:disabled { opacity:.58; cursor:wait; }
+    #cv3-toolbar #cv3-zip { background:linear-gradient(110deg,#116b57,#087e75); border-color:#42e6b7; color:#d5fff1; }
+    #cv3-toolbar #cv3-beautify { background:linear-gradient(110deg,#493276,#34275f 60%,#243f69); border-color:#b39cff; color:#eee5ff; }
+    #cv3-toolbar #cv3-archive { background:linear-gradient(110deg,#17634d,#1a795e 55%,#176b73); border-color:#8bf0bd; color:#e2fff0; }
+    #cv3-toolbar #cv3-handoff { background:linear-gradient(110deg,#49316f,#563b83 55%,#304f79); border-color:#c0a5ff; color:#f0e7ff; }
+    #cv3-toolbar #cv3-handoff:hover:not(:disabled) { box-shadow:0 5px 18px rgba(137,100,255,.28),0 0 16px rgba(173,139,255,.2); border-color:#e2d3ff; }
+    #cv3-status { position:relative; right:auto; top:auto; bottom:auto; transform:none; z-index:auto; width:100%; max-width:none; margin-top:2px; padding:9px 11px; border-radius:9px; background:linear-gradient(135deg,rgba(17,31,31,.98),rgba(17,24,39,.98)); border:1px solid rgba(76,200,163,.52); color:#b4ffe4; font:13px/1.5 system-ui,sans-serif; box-shadow:0 6px 18px #0007,0 0 12px rgba(0,220,165,.08); display:none; overflow-wrap:anywhere; }
+    #cv3-toolbar.cv3-collapsed #cv3-status { display:none!important; }
+    @media (prefers-reduced-motion:no-preference) {
+      #cv3-toolbar:not(.cv3-collapsed) #cv3-handoff { animation:cv3-soft-pulse 4.5s ease-in-out infinite; }
+      @keyframes cv3-soft-pulse { 0%,100% { box-shadow:inset 0 1px rgba(255,255,255,.07),0 2px 7px rgba(0,0,0,.16); } 50% { box-shadow:inset 0 1px rgba(255,255,255,.12),0 3px 13px rgba(137,100,255,.13); } }
     }
+    @media (prefers-reduced-motion:reduce) { #cv3-toolbar,#cv3-toolbar button,#cv3-toggle { transition:none!important; animation:none!important; } }
+    @media (max-width:700px) { #cv3-toolbar { right:5px; width:158px; } #cv3-status { right:172px; width:min(260px,calc(100vw - 190px)); } }
   `;
   document.head.appendChild(style);
 
   const toolbar = document.createElement('div');
   toolbar.id = 'cv3-toolbar';
+  const toggleButton = document.createElement('button');
+  toggleButton.id = 'cv3-toggle';
+  toggleButton.type = 'button';
+  toggleButton.setAttribute('aria-controls', 'cv3-actions');
+  const actions = document.createElement('div');
+  actions.id = 'cv3-actions';
   const statusBox = document.createElement('div');
   statusBox.id = 'cv3-status';
-  document.body.append(toolbar, statusBox);
+  document.body.append(toolbar);
 
+  let statusTimer = null;
+  function dismissStatus() {
+    if (statusTimer !== null) clearTimeout(statusTimer);
+    statusTimer = null;
+    statusBox.style.display = 'none';
+  }
   function status(message, error = false) {
+    if (statusTimer !== null) clearTimeout(statusTimer);
+    statusTimer = null;
     statusBox.textContent = message;
-    statusBox.style.display = 'block';
     statusBox.style.color = error ? '#ffaaaa' : '#9fffd9';
+    // The notification belongs to the expanded toolbar. Never leave it floating
+    // beside the page after the user collapses the ChatVault control.
+    statusBox.style.display = collapsed ? 'none' : 'block';
+    if (!collapsed) {
+      statusTimer = setTimeout(() => {
+        statusBox.style.display = 'none';
+        statusTimer = null;
+      }, 6500);
+    }
     console[error ? 'error' : 'log'](PREFIX, message);
   }
 
@@ -1532,8 +1736,183 @@ async function collectCurrentConversation() {
     button.textContent = label;
     if (key === 'zip') button.title = 'Markdown + PDF + HTML + JSON in one archive';
     buttons[key] = button;
-    toolbar.appendChild(button);
+    actions.appendChild(button);
   }
+
+  const archiveButton = document.createElement('button');
+  archiveButton.id = 'cv3-archive';
+  archiveButton.type = 'button';
+  archiveButton.textContent = '↗ ARCHIVE + BEAUTIFY';
+  archiveButton.title = 'Create or reuse a ChatGPT share link, then import and beautify it in ChatVault';
+  actions.insertBefore(archiveButton, actions.firstChild);
+  if (detectPagePlatform().id !== 'chatgpt') archiveButton.hidden = true;
+
+  const handoffButton = document.createElement('button');
+  handoffButton.id = 'cv3-handoff';
+  handoffButton.type = 'button';
+  handoffButton.textContent = '⧉ COPY AGENT HANDOFF';
+  handoffButton.title = 'Generate the structured agent handoff and copy it to your clipboard';
+  actions.insertBefore(handoffButton, archiveButton);
+
+  const COLLAPSE_KEY = 'chatvault:toolbar-collapsed';
+  let collapsed = true;
+  try {
+    const saved = localStorage.getItem(COLLAPSE_KEY);
+    if (saved === '0') collapsed = false;
+  } catch {}
+  function setCollapsed(next) {
+    collapsed = Boolean(next);
+    if (collapsed) dismissStatus();
+    toolbar.classList.toggle('cv3-collapsed', collapsed);
+    toggleButton.textContent = collapsed ? '🔓📜 CV +' : '🔓📜 CV −';
+    toggleButton.title = collapsed ? 'Expand ChatVault tools' : 'Collapse ChatVault tools';
+    toggleButton.setAttribute('aria-expanded', String(!collapsed));
+    try { localStorage.setItem(COLLAPSE_KEY, collapsed ? '1' : '0'); } catch {}
+  }
+  toggleButton.addEventListener('click', () => setCollapsed(!collapsed));
+  toolbar.append(toggleButton, actions, statusBox);
+  setCollapsed(collapsed);
+
+  const CHATVAULT_HOME = 'https://chat-vault.pages.dev/';
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function visibleElement(element) {
+    return !!(element && (element.offsetWidth || element.offsetHeight || element.getClientRects().length));
+  }
+  function readShareUrl() {
+    const candidates = [...document.querySelectorAll('[role="dialog"] a[href], [role="dialog"] input, [role="dialog"] textarea')];
+    for (const element of candidates) {
+      const value = element.href || element.value || element.getAttribute('value') || '';
+      try {
+        const url = new URL(value, location.href);
+        if (url.protocol === 'https:' && /(^|\.)chatgpt\.com$/.test(url.hostname) &&
+            /^\/share\/[A-Za-z0-9_-]+/.test(url.pathname)) return url.href;
+      } catch {}
+    }
+    return '';
+  }
+  async function waitForShareUrl(timeout = 18000) {
+    const started = Date.now();
+    while (Date.now() - started < timeout) {
+      const link = readShareUrl();
+      if (link) return link;
+      await sleep(250);
+    }
+    return '';
+  }
+  function findShareAction(labels) {
+    const buttons = [...document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"], button')].filter(visibleElement);
+    return buttons.find(button => {
+      const label = [button.innerText, button.textContent, button.getAttribute('aria-label'),
+        button.getAttribute('data-testid'), button.title].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+      return labels.some(pattern => pattern.test(label));
+    });
+  }
+  async function createOrGetChatGPTShareUrl() {
+    if (detectPagePlatform().id !== 'chatgpt' || !getChatRoute()) {
+      throw new Error('Open a ChatGPT conversation first. This action currently creates share links for ChatGPT chats.');
+    }
+    const existing = readShareUrl();
+    if (existing) return existing;
+    const shareButton = [...document.querySelectorAll('button, [role="button"]')].find(button => {
+      if (!visibleElement(button)) return false;
+      const label = [button.innerText, button.getAttribute('aria-label'), button.title, button.dataset.testid]
+        .filter(Boolean).join(' ').trim();
+      return /(^|\b)share(\b|$)/i.test(label) && !/shared link/i.test(label);
+    });
+    if (!shareButton) throw new Error('Could not find ChatGPT’s Share button. Open the conversation fully and try again.');
+    shareButton.click();
+    await sleep(350);
+    let link = await waitForShareUrl(900);
+    if (link) return link;
+    const createButton = findShareAction([/create\s+(a\s+)?link/i, /create\s+shared\s+link/i, /share\s+link/i]);
+    if (createButton) {
+      createButton.click();
+      link = await waitForShareUrl(12000);
+      if (link) return link;
+    }
+    const copyButton = findShareAction([/copy\s+link/i, /copy\s+shared\s+link/i]);
+    if (copyButton) {
+      copyButton.click();
+      await sleep(350);
+      link = readShareUrl();
+      if (link) return link;
+      try {
+        const clipboard = await navigator.clipboard.readText();
+        const url = new URL(clipboard.trim());
+        if (url.protocol === 'https:' && /(^|\.)chatgpt\.com$/.test(url.hostname) &&
+            /^\/share\/[A-Za-z0-9_-]+/.test(url.pathname)) return url.href;
+      } catch {}
+    }
+    throw new Error('ChatGPT did not expose a share URL. Check the Share dialog and try again.');
+  }
+
+  async function archiveAndBeautify() {
+    if (archiveButton.disabled) return;
+    archiveButton.disabled = true;
+    let destination = null;
+    try {
+      destination = window.open('about:blank', '_blank');
+      if (!destination) throw new Error('The browser blocked the ChatVault tab. Allow popups for ChatGPT and try again.');
+      status('Creating or retrieving the ChatGPT share link…');
+      const shareUrl = await createOrGetChatGPTShareUrl();
+      const target = new URL(shareUrl);
+      if (target.origin !== 'https://chatgpt.com' && target.origin !== 'https://chat.openai.com') {
+        throw new Error('ChatGPT returned an unexpected share-link host.');
+      }
+      const handoff = new URL(CHATVAULT_HOME);
+      handoff.searchParams.set('cv-share', target.href);
+      handoff.searchParams.set('cv-auto', '1');
+      destination.location.replace(handoff.href);
+      status('✓ Share link captured. ChatVault is importing, archiving and beautifying this conversation in the new tab.');
+    } catch (error) {
+      if (destination && !destination.closed) destination.close();
+      status(error.message || 'Could not archive this conversation.', true);
+    } finally {
+      archiveButton.disabled = false;
+    }
+  }
+  archiveButton.addEventListener('click', archiveAndBeautify);
+
+  async function copyAgentHandoff() {
+    if (handoffButton.disabled) return;
+    handoffButton.disabled = true;
+    try {
+      status('Reading the conversation and preparing agent handoff…');
+      const conv = await collectCurrentConversation();
+      if (!conv || !Array.isArray(conv.messages) || !conv.messages.length) {
+        throw new Error('No conversation messages were found on this page.');
+      }
+      const transcript = renderMarkdown(conv);
+      const structuredBrief = buildAgentHandoff(conv);
+      const handoff = [
+        structuredBrief,
+        '## Full conversation transcript',
+        '',
+        transcript.trim(),
+        ''
+      ].join('\n');
+      try {
+        await navigator.clipboard.writeText(handoff);
+      } catch (clipboardError) {
+        const textarea = document.createElement('textarea');
+        textarea.value = handoff;
+        textarea.setAttribute('readonly', '');
+        textarea.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand('copy');
+        textarea.remove();
+        if (!copied) throw clipboardError;
+      }
+      status(`✓ Agent handoff copied to clipboard (${conv.messages.length} messages). Paste it straight into your coding agent.`);
+    } catch (error) {
+      console.error(PREFIX, error);
+      status(error.message || 'Could not generate the agent handoff.', true);
+    } finally {
+      handoffButton.disabled = false;
+    }
+  }
+  handoffButton.addEventListener('click', copyAgentHandoff);
 
   async function beautifyCurrent() {
     status('Beautifying conversation…');

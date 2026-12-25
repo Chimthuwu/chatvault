@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         ChatVault — Export any LLM chat (MD / PDF / ZIP)
 // @namespace    https://github.com/Chimthuwu/chatvault
-// @version      3.3.0
-// @description  Export chats and return normalized JSON to ChatVault with a same-tab round trip.
+// @version      3.6.4
+// @updateURL    https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
+// @downloadURL  https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
+// @description  Vertical ChatVault sidebar with agent handoff, ChatGPT archive and beautify, exports, and automatic continuation retrieval.
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
@@ -20,7 +22,6 @@
 // @match        https://www.bing.com/chat/*
 // @match        https://chat-vault.pages.dev/*
 // @match        https://*.chat-vault.pages.dev/*
-// @match        https://chatvault.nyan-anonymous-d45.workers.dev/*
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
