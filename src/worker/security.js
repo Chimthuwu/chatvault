@@ -24,6 +24,7 @@ export function validateShareUrl(input) {
   }
   const platform = PLATFORMS.find(p => p.hosts.some(h => hostname === h || hostname.endsWith('.' + h)));
   if (!platform) throw new UrlError(`Unsupported host. Supported: ${PLATFORMS.map(p => p.label).join(', ')}.`);
+  if (platform.browserOnly) throw new UrlError('Devin sessions must be extracted in your signed-in browser using the userscript.');
   if (!platform.share.test(url.pathname)) {
     throw new UrlError(`That ${platform.label} URL is not a recognized public share link. Only public shares can be fetched.`);
   }

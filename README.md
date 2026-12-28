@@ -6,7 +6,7 @@
 
 **Your AI chats. Yours to keep.**
 
-One-click export for ChatGPT, Claude, Gemini, Grok, DeepSeek, Perplexity and Copilot — to Markdown, PDF, HTML, ZIP and images. No account, no API key, no external conversion service.
+One-click export for ChatGPT, Claude, Gemini, Grok, DeepSeek, Perplexity, Copilot and Devin — to Markdown, PDF, HTML, ZIP and images. No account, no API key, no external conversion service.
 
 [![Live demo](https://img.shields.io/badge/🌐-Live%20demo-00dca5?style=for-the-badge)](https://chatvault.nyan-anonymous-d45.workers.dev)
 [![Tests](https://img.shields.io/badge/tests-25%20passing-brightgreen?style=for-the-badge)](tests/)
@@ -91,7 +91,14 @@ AI enhancement is deliberately **opt-in**: ChatVault never sends a conversation 
 | DeepSeek | — | ✅ | ✅ (`/s/…`) |
 | Perplexity | — | ✅ | ✅ (`/search/…`) |
 | Copilot | — | ✅ | ✅ (`/chat/…`) |
+| Devin (`app.devin.ai/sessions/…`) | — | ✅ signed-in browser | Session link via browser only; no Worker request |
 | Anything else | — | generic heuristic | paste JSON / transcript |
+
+### Export a Devin session
+
+Open a session in your signed-in browser, expand ChatVault and use **ZIP**, **PDF**, **MD**, **HTML**, **PRINT**, or **IMAGES ONLY**. ChatVault walks the virtualized transcript from oldest to newest, restores your scroll position, and keeps user/Devin messages, visible work summaries, code, available image attachments and rendered artifact previews. Alternatively paste the session URL into ChatVault's Conversation URL field with the updated userscript installed. No Devin API key or public share is required.
+
+This is a transcript export, not a backup of the Devin VM: unopened artifacts, files, and collapsed individual tool details are not downloaded. Image-heavy sessions that exceed the automatic handoff limit should be exported directly from the Devin tab.
 
 ## How it works
 

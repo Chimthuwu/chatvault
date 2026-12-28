@@ -4,7 +4,7 @@
 // ==UserScript==
 // @name         ChatVault — Export any LLM chat (MD / PDF / ZIP)
 // @namespace    https://github.com/Chimthuwu/chatvault
-// @version      3.7.0
+// @version      3.8.0
 // @updateURL    https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
 // @downloadURL  https://raw.githubusercontent.com/Chimthuwu/chatvault/main/userscripts/chatvault.user.js
 // @description  Vertical ChatVault sidebar with agent handoff, ChatGPT archive and beautify, exports, and automatic continuation retrieval.
@@ -21,6 +21,7 @@
 // @connect      x.ai
 // @connect      twimg.com
 // @connect      *
+// @match        https://app.devin.ai/*
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @match        https://claude.ai/*
@@ -51,12 +52,20 @@ const PLATFORMS = [
   { id: 'grok', label: 'Grok', hosts: ['grok.com', 'x.com'], share: /^\/grok\/share\//, structured: false },
   { id: 'deepseek', label: 'DeepSeek', hosts: ['chat.deepseek.com'], share: /^\/s\//, structured: false },
   { id: 'perplexity', label: 'Perplexity', hosts: ['www.perplexity.ai', 'perplexity.ai'], share: /^\/search\//, structured: false },
+  { id: 'devin', label: 'Devin', hosts: ['app.devin.ai'], share: /(?!)/, structured: false, browserOnly: true },
   { id: 'copilot', label: 'Copilot', hosts: ['copilot.microsoft.com', 'bing.com'], share: /\/chat\//, structured: false }
 ];
 
 function platformForHost(hostname = '') {
   const host = String(hostname).toLowerCase().replace(/^www\./, '');
   return PLATFORMS.find(p => p.hosts.some(h => host === h || host.endsWith('.' + h))) || null;
+}
+
+// Private Devin sessions can only be read in the user's signed-in browser.
+// Accept session tabs as well, but never artifact/share-looking or directory URLs.
+function devinSessionId(url) {
+  if (!url || url.origin !== 'https://app.devin.ai' || url.username || url.password) return null;
+  return url.pathname.match(/^\/sessions\/([A-Za-z0-9_-]{4,256})(?:\/tab\/[^/]+)?\/?$/)?.[1] || null;
 }
 
 function slugify(value, max = 90) {
@@ -1342,6 +1351,10 @@ function buildEditorialPrompt(input) {
 
 const DOM_PLATFORMS = [
   {
+    id: 'devin', hosts: ['app.devin.ai'], label: 'Devin',
+    selectors: ['[data-testid="transcript-initial-user-message"]', '[data-testid="transcript-user-message"]', '[data-testid="transcript-agent-message"]']
+  },
+  {
     id: 'claude', hosts: ['claude.ai'], label: 'Claude',
     selectors: ['[data-testid="user-message"]', '[data-testid="assistant-message"]', '.font-claude-response', '[data-message-author-role]']
   },
@@ -1398,7 +1411,10 @@ const NOT_CHAT = 'nav, aside, header, footer, form, [role="navigation"], [role="
 const TURN = 'user-query, model-response, [data-testid^="conversation-turn"], [data-message-author-role], article';
 
 function collectPageImages(root = document) {
-  const scope = root.querySelector('main') || root.body || root;
+  const scope = detectPagePlatform().id === 'devin'
+    ? devinTranscript(root, devinSessionId(new URL(location.href)))
+    : root.querySelector('main') || root.body || root;
+  if (!scope) return [];
   return Array.from(scope.querySelectorAll('img')).filter(img => isContentImage(img) && !img.closest(NOT_CHAT));
 }
 
@@ -1527,6 +1543,124 @@ function extractFromDOM(root = document, platform = detectPagePlatform()) {
     role: message.role === 'human' ? 'user' : message.role === 'model' ? 'assistant' : message.role,
     content: [{ type: 'text', text: [...new Set(message.parts)].join('\n\n') }]
   })));
+}
+
+// Devin's transcript is virtualized. The stable row keys and author markers
+// below are present in the signed-in session UI; do not scrape the workspace/sidebar.
+const DEVIN_TRANSCRIPT = '[data-scroll-restoration-id^="transcript-"]';
+const DEVIN_ROW = '[data-transcript-row-key]';
+const DEVIN_MESSAGE = '[data-message-author]';
+function devinTranscript(root, id) {
+  // The main transcript has its session identity in the scroll restoration attribute.
+  const scope = root.querySelector('[data-workspace-region="session"]') || root;
+  return [...scope.querySelectorAll(DEVIN_TRANSCRIPT)].find(el =>
+    el.getAttribute('data-scroll-restoration-id') === 'transcript-devin-' + id) ||
+    scope.querySelector(DEVIN_TRANSCRIPT);
+}
+const DEVIN_CHROME = '[data-find-exclude], [data-quote-exclude], [data-avoid-text], [data-chat-gutter-timestamp], [role="toolbar"], [aria-hidden="true"], .sr-only';
+
+function devinMessageMarkdown(node, root) {
+  const clone = node.cloneNode(true);
+  // Preserve resolved URLs on detached clones (especially on imported pages).
+  for (const [i, img] of [...clone.querySelectorAll('img')].entries()) {
+    const original = node.querySelectorAll('img')[i];
+    if (original && isContentImage(original)) {
+      img.removeAttribute('srcset');
+      img.removeAttribute('sizes');
+      img.setAttribute('src', imageSrc(original));
+    } else img.remove();
+  }
+  clone.querySelectorAll(DEVIN_CHROME).forEach(el => el.remove());
+  for (const a of clone.querySelectorAll('a[href]')) {
+    try { a.setAttribute('href', new URL(a.getAttribute('href'), root.baseURI).href); } catch {}
+  }
+  // Devin shows downloadable artifacts as filename buttons. Keep the filename and
+  // use the real session attachment link if it is currently available in the UI.
+  const links = [...root.querySelectorAll('[data-workspace-region="artifacts"] a[href]')];
+  for (const button of clone.querySelectorAll('button')) {
+    const name = button.textContent.trim();
+    if (!/^[^\r\n<>]{1,180}\.[A-Za-z0-9]{1,12}$/.test(name)) continue;
+    const link = links.find(a => {
+      try { return decodeURIComponent(new URL(a.href).pathname).endsWith('/tab/attachment:' + name); }
+      catch { return false; }
+    });
+    const replacement = root.createElement('span');
+    replacement.textContent = link ? `[Attachment: ${name}](${link.href})` : `[Attachment: ${name}]`;
+    button.replaceWith(replacement);
+  }
+  return nodeToMarkdown(clone).trim();
+}
+
+function readDevinRows(transcript, root = document) {
+  const rows = [];
+  for (const row of transcript.querySelectorAll(DEVIN_ROW)) {
+    const id = row.getAttribute('data-transcript-row-key');
+    if (!id) continue;
+    const message = row.querySelector(DEVIN_MESSAGE);
+    let role, content;
+    if (message) {
+      const author = message.getAttribute('data-message-author');
+      if (author !== 'user' && author !== 'devin' && author !== 'assistant') continue;
+      role = author === 'user' ? 'user' : 'assistant';
+      content = devinMessageMarkdown(message, root);
+    } else {
+      const event = row.querySelector('[data-testid="transcript-worklog-row"], [data-testid="transcript-memory-drive-synced"]');
+      const isGroup = id.startsWith('work_group:');
+      if (!event && !isGroup) continue; // e.g. the first-session onboarding banner
+      role = 'tool';
+      const summary = isGroup ? row.querySelector('button')?.textContent.trim() : '';
+      content = [summary, devinMessageMarkdown(event || row, root)].filter(Boolean).join('\n\n');
+    }
+    if (!content) continue;
+    const millis = Number(row.getAttribute('data-timestamp') || message?.getAttribute('data-message-ts'));
+    const timestamp = millis > 0 && Number.isFinite(millis) ? new Date(millis).toISOString() : null;
+    rows.push({ id, role, timestamp, content: [{ type: 'text', text: content }] });
+  }
+  return rows;
+}
+
+// Collect overlapping viewports, dedupe by Devin's stable row ID, then restore
+// the user's original scroll position. Bound the scan; explicitly flag partial exports.
+async function collectDevinRows(transcript, root = document, {
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  maxSteps = 280, onProgress = () => {}
+} = {}) {
+  const originalTop = transcript.scrollTop;
+  const seen = new Map();
+  let complete = false;
+  const capture = () => {
+    for (const row of readDevinRows(transcript, root)) seen.set(row.id, row);
+    onProgress(seen.size);
+  };
+  try {
+    // Jump up first and allow older pages to be prepended before scanning down.
+    let stable = 0, previous = '';
+    for (let attempt = 0; attempt < 12 && stable < 2; attempt++) {
+      transcript.scrollTop = 0;
+      await wait(220);
+      capture();
+      const signature = transcript.scrollHeight + ':' + transcript.querySelector(DEVIN_ROW)?.getAttribute('data-transcript-row-key');
+      stable = signature === previous && transcript.scrollTop < 2 ? stable + 1 : 0;
+      previous = signature;
+    }
+    const reachedStart = stable >= 2;
+    let bottom = 0;
+    for (let step = 0; step < maxSteps; step++) {
+      capture();
+      const limit = Math.max(0, transcript.scrollHeight - transcript.clientHeight);
+      if (transcript.scrollTop >= limit - 2) {
+        if (++bottom >= 3) { complete = reachedStart; break; }
+      } else bottom = 0;
+      transcript.scrollTop = Math.min(limit, transcript.scrollTop + Math.max(100, Math.floor(transcript.clientHeight * 0.7)));
+      await wait(180);
+    }
+  } finally {
+    transcript.scrollTop = originalTop;
+  }
+  // Older rows can be prepended while loading. All current Devin rows expose a timestamp.
+  const messages = [...seen.values()].sort((a, b) =>
+    a.timestamp && b.timestamp ? a.timestamp.localeCompare(b.timestamp) : 0);
+  return { messages, complete };
 }
 
 // ---- ChatGPT structured backend path (verified working against /c/ conversations) ----
@@ -1665,6 +1799,32 @@ async function collectCurrentConversation() {
   let conversation = null;
   let method = 'Rendered page DOM';
   const warnings = [];
+
+  if (platform.id === 'devin') {
+    const id = devinSessionId(new URL(location.href));
+    if (!id) throw new Error('Open a Devin session first (app.devin.ai/sessions/…).');
+    let transcript;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      transcript = devinTranscript(document, id);
+      if (transcript?.querySelector(DEVIN_ROW)) break;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    if (!transcript?.querySelector(DEVIN_ROW)) throw new Error('No Devin transcript found. Open the session and wait for its messages to load.');
+    const scan = await collectDevinRows(transcript);
+    if (devinSessionId(new URL(location.href)) !== id || !transcript.isConnected) {
+      throw new Error('The Devin session changed during export. Open the intended session and retry.');
+    }
+    if (!scan.messages.some(m => m.role === 'user' || m.role === 'assistant')) {
+      throw new Error('No Devin chat messages found in this session.');
+    }
+    if (!scan.complete) warnings.push('The Devin history scan reached its safety limit. Some messages may be missing; retry after scrolling to the start.');
+    warnings.push('Only chat messages, visible work summaries and rendered attachments are included; unopened files and collapsed tool details are not downloaded.');
+    return toConversation({
+      id, title: document.title.replace(/\s*[-|–—]\s*Devin\s*$/i, '').trim() || 'Devin session',
+      source: location.href, messages: scan.messages, platform: 'devin',
+      method: 'Devin session transcript', warnings
+    });
+  }
 
   if (platform.id === 'chatgpt') {
     const route = getChatRoute();
@@ -1864,6 +2024,7 @@ async function addJpegData(images, maxSide = 1600) {
   const REQUEST_KEY = 'chatvault:browser-extract-request';
   const isExtractionTarget = (target, platform) =>
     platform.share.test(target.pathname) ||
+    (platform.id === 'devin' && Boolean(devinSessionId(target))) ||
     (platform.id === 'chatgpt' && /^\/c\/[A-Za-z0-9_-]+\/?$/.test(target.pathname));
   const RESULT_KEY = 'chatvault:browser-extract-result';
 
@@ -1932,8 +2093,10 @@ async function addJpegData(images, maxSide = 1600) {
         returnTarget.hostname.endsWith('.chat-vault.pages.dev');
       const requestedPlatform = platformForHost(target.hostname);
       const pagePlatform = detectPagePlatform();
-      const requestedId = target.pathname.split('/').filter(Boolean).pop();
-      const pageId = location.pathname.split('/').filter(Boolean).pop();
+      const requestedId = requestedPlatform?.id === 'devin'
+        ? devinSessionId(target) : target.pathname.split('/').filter(Boolean).pop();
+      const pageId = requestedPlatform?.id === 'devin'
+        ? devinSessionId(new URL(location.href)) : location.pathname.split('/').filter(Boolean).pop();
       if (!allowedReturnHost || returnTarget.protocol !== 'https:' ||
           new URLSearchParams(returnTarget.hash.slice(1)).get('cv-return') !== request.token ||
           !requestedPlatform || requestedPlatform.id !== pagePlatform.id ||
@@ -1954,6 +2117,28 @@ async function addJpegData(images, maxSide = 1600) {
             }
           } catch (error) { lastError = error; }
           if (attempt < 7) await new Promise(resolve => setTimeout(resolve, 850));
+        }
+        if (conversation && requestedPlatform.id === 'devin') {
+          const urls = collectImageUrls(conversation);
+          if (urls.length) {
+            // Avoid making an image-heavy session wait beyond the GM handoff budget.
+            if (urls.length > 12) throw new Error('This Devin session contains many images. Use the userscript ZIP export directly from Devin.');
+            let timer;
+            const { images, failed } = await Promise.race([
+              loadImages(urls),
+              new Promise((_, reject) => { timer = setTimeout(() =>
+                reject(new Error('Image transfer timed out. Use ZIP export directly from Devin.')), 20000); })
+            ]).finally(() => clearTimeout(timer));
+            for (const message of conversation.messages) {
+              for (const block of message.content) {
+                if (block.type !== 'text') continue;
+                block.text = replaceImages(block.text, ({ url, alt, match }) =>
+                  images.has(url) ? imageMarkdown(images.get(url).dataUrl, alt) : match);
+              }
+            }
+            if (failed.length) conversation.metadata.warnings.push(
+              `${failed.length} Devin image(s) could not be downloaded. Export directly from the session for another attempt.`);
+          }
         }
         result = conversation
           ? { token: request.token, success: true, conversation, sourceUrl: location.href }
@@ -1977,7 +2162,9 @@ async function addJpegData(images, maxSide = 1600) {
       }
     }
     GM_addValueChangeListener(REQUEST_KEY, (_key, _oldValue, request) => {
-      if (request) processBrowserRequest(request);
+      // Devin imports are private and must be read only in the requesting tab
+      // after the explicit navigation, not in another open session tab.
+      if (request && detectPagePlatform().id !== 'devin') processBrowserRequest(request);
     });
     Promise.resolve(GM_getValue(REQUEST_KEY)).then(request => {
       if (request) processBrowserRequest(request);
@@ -2293,9 +2480,16 @@ async function addJpegData(images, maxSide = 1600) {
 
   async function exportImages() {
     status('Looking for images…');
-    let urls = [];
-    try { urls = collectImageUrls(await collectCurrentConversation()); }
-    catch (error) { console.warn(PREFIX, 'conversation read failed, scanning the page instead:', error); }
+    let urls = [], title;
+    try {
+      const conv = await collectCurrentConversation();
+      urls = collectImageUrls(conv);
+      title = conv.title;
+    }
+    catch (error) {
+      if (detectPagePlatform().id === 'devin') throw error;
+      console.warn(PREFIX, 'conversation read failed, scanning the page instead:', error);
+    }
     const loaded = await fetchImages(urls);
     // ChatGPT's stored data can miss or hide pictures that are visible on the page.
     if (!urls.length || loaded.failed.length) {
@@ -2308,7 +2502,7 @@ async function addJpegData(images, maxSide = 1600) {
         ? `Found ${loaded.failed.length} image(s) but none could be downloaded. See the console for details.`
         : 'No images found. Scroll to the top of the chat so every message loads, then try again.');
     }
-    const title = document.title.replace(/\s*[-|]\s*(ChatGPT|Claude|Gemini|Grok|DeepSeek).*$/i, '');
+    title ||= document.title.replace(/\s*[-|]\s*(ChatGPT|Claude|Gemini|Grok|DeepSeek|Devin).*$/i, '');
     downloadBlob(makeZip(unique.map((image, i) => ({ name: imageName(i, image), data: image.bytes }))),
       slugify(title) + '-images.zip');
     status(`✓ ${unique.length} image(s) saved.${missingNote(loaded.failed)}`);
