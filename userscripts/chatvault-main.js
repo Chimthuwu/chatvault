@@ -10,6 +10,7 @@
   const REQUEST_KEY = 'chatvault:browser-extract-request';
   const isExtractionTarget = (target, platform) =>
     platform.share.test(target.pathname) ||
+    (platform.id === 'devin' && Boolean(devinSessionId(target))) ||
     (platform.id === 'chatgpt' && /^\/c\/[A-Za-z0-9_-]+\/?$/.test(target.pathname));
   const RESULT_KEY = 'chatvault:browser-extract-result';
 
@@ -78,8 +79,10 @@
         returnTarget.hostname.endsWith('.chat-vault.pages.dev');
       const requestedPlatform = platformForHost(target.hostname);
       const pagePlatform = detectPagePlatform();
-      const requestedId = target.pathname.split('/').filter(Boolean).pop();
-      const pageId = location.pathname.split('/').filter(Boolean).pop();
+      const requestedId = requestedPlatform?.id === 'devin'
+        ? devinSessionId(target) : target.pathname.split('/').filter(Boolean).pop();
+      const pageId = requestedPlatform?.id === 'devin'
+        ? devinSessionId(new URL(location.href)) : location.pathname.split('/').filter(Boolean).pop();
       if (!allowedReturnHost || returnTarget.protocol !== 'https:' ||
           new URLSearchParams(returnTarget.hash.slice(1)).get('cv-return') !== request.token ||
           !requestedPlatform || requestedPlatform.id !== pagePlatform.id ||
@@ -100,6 +103,28 @@
             }
           } catch (error) { lastError = error; }
           if (attempt < 7) await new Promise(resolve => setTimeout(resolve, 850));
+        }
+        if (conversation && requestedPlatform.id === 'devin') {
+          const urls = collectImageUrls(conversation);
+          if (urls.length) {
+            // Avoid making an image-heavy session wait beyond the GM handoff budget.
+            if (urls.length > 12) throw new Error('This Devin session contains many images. Use the userscript ZIP export directly from Devin.');
+            let timer;
+            const { images, failed } = await Promise.race([
+              loadImages(urls),
+              new Promise((_, reject) => { timer = setTimeout(() =>
+                reject(new Error('Image transfer timed out. Use ZIP export directly from Devin.')), 20000); })
+            ]).finally(() => clearTimeout(timer));
+            for (const message of conversation.messages) {
+              for (const block of message.content) {
+                if (block.type !== 'text') continue;
+                block.text = replaceImages(block.text, ({ url, alt, match }) =>
+                  images.has(url) ? imageMarkdown(images.get(url).dataUrl, alt) : match);
+              }
+            }
+            if (failed.length) conversation.metadata.warnings.push(
+              `${failed.length} Devin image(s) could not be downloaded. Export directly from the session for another attempt.`);
+          }
         }
         result = conversation
           ? { token: request.token, success: true, conversation, sourceUrl: location.href }
@@ -123,7 +148,9 @@
       }
     }
     GM_addValueChangeListener(REQUEST_KEY, (_key, _oldValue, request) => {
-      if (request) processBrowserRequest(request);
+      // Devin imports are private and must be read only in the requesting tab
+      // after the explicit navigation, not in another open session tab.
+      if (request && detectPagePlatform().id !== 'devin') processBrowserRequest(request);
     });
     Promise.resolve(GM_getValue(REQUEST_KEY)).then(request => {
       if (request) processBrowserRequest(request);
@@ -439,9 +466,16 @@
 
   async function exportImages() {
     status('Looking for images…');
-    let urls = [];
-    try { urls = collectImageUrls(await collectCurrentConversation()); }
-    catch (error) { console.warn(PREFIX, 'conversation read failed, scanning the page instead:', error); }
+    let urls = [], title;
+    try {
+      const conv = await collectCurrentConversation();
+      urls = collectImageUrls(conv);
+      title = conv.title;
+    }
+    catch (error) {
+      if (detectPagePlatform().id === 'devin') throw error;
+      console.warn(PREFIX, 'conversation read failed, scanning the page instead:', error);
+    }
     const loaded = await fetchImages(urls);
     // ChatGPT's stored data can miss or hide pictures that are visible on the page.
     if (!urls.length || loaded.failed.length) {
@@ -454,7 +488,7 @@
         ? `Found ${loaded.failed.length} image(s) but none could be downloaded. See the console for details.`
         : 'No images found. Scroll to the top of the chat so every message loads, then try again.');
     }
-    const title = document.title.replace(/\s*[-|]\s*(ChatGPT|Claude|Gemini|Grok|DeepSeek).*$/i, '');
+    title ||= document.title.replace(/\s*[-|]\s*(ChatGPT|Claude|Gemini|Grok|DeepSeek|Devin).*$/i, '');
     downloadBlob(makeZip(unique.map((image, i) => ({ name: imageName(i, image), data: image.bytes }))),
       slugify(title) + '-images.zip');
     status(`✓ ${unique.length} image(s) saved.${missingNote(loaded.failed)}`);

@@ -11,8 +11,8 @@ const bridgeFile = fileURLToPath(new URL('../userscripts/chatvault-main.js', imp
 test('generated userscript is self-contained and parses', () => {
   const source = readFileSync(file, 'utf8');
   assert.match(source, /\/\/ ==UserScript==/);
-  assert.match(source, /@version\s+3.7.0/);
-  for (const host of ['chatgpt.com', 'claude.ai', 'gemini.google.com', 'g.co', 'grok.com', 'chat.deepseek.com', 'perplexity.ai', 'copilot.microsoft.com']) {
+  assert.match(source, /@version\s+3.8.0/);
+  for (const host of ['chatgpt.com', 'claude.ai', 'gemini.google.com', 'g.co', 'grok.com', 'chat.deepseek.com', 'perplexity.ai', 'copilot.microsoft.com', 'app.devin.ai']) {
     assert.ok(source.includes(host), `missing @match host: ${host}`);
   }
   assert.doesNotMatch(source, /^export\s+/m);

@@ -9,12 +9,20 @@ export const PLATFORMS = [
   { id: 'grok', label: 'Grok', hosts: ['grok.com', 'x.com'], share: /^\/grok\/share\//, structured: false },
   { id: 'deepseek', label: 'DeepSeek', hosts: ['chat.deepseek.com'], share: /^\/s\//, structured: false },
   { id: 'perplexity', label: 'Perplexity', hosts: ['www.perplexity.ai', 'perplexity.ai'], share: /^\/search\//, structured: false },
+  { id: 'devin', label: 'Devin', hosts: ['app.devin.ai'], share: /(?!)/, structured: false, browserOnly: true },
   { id: 'copilot', label: 'Copilot', hosts: ['copilot.microsoft.com', 'bing.com'], share: /\/chat\//, structured: false }
 ];
 
 export function platformForHost(hostname = '') {
   const host = String(hostname).toLowerCase().replace(/^www\./, '');
   return PLATFORMS.find(p => p.hosts.some(h => host === h || host.endsWith('.' + h))) || null;
+}
+
+// Private Devin sessions can only be read in the user's signed-in browser.
+// Accept session tabs as well, but never artifact/share-looking or directory URLs.
+export function devinSessionId(url) {
+  if (!url || url.origin !== 'https://app.devin.ai' || url.username || url.password) return null;
+  return url.pathname.match(/^\/sessions\/([A-Za-z0-9_-]{4,256})(?:\/tab\/[^/]+)?\/?$/)?.[1] || null;
 }
 
 export function slugify(value, max = 90) {

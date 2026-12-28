@@ -1,9 +1,10 @@
 // ChatVault web app — all conversions happen locally; only /api/resolve touches the network.
 import {
-  toConversation, parseImport, renderMarkdown, renderHtml, platformForHost,
+  toConversation, parseImport, renderMarkdown, renderHtml, platformForHost, devinSessionId, collectImageUrls, replaceImages,
   downloadBlob, messageToText, roleLabel, slugify, openPrintWindow, extractContinuationReference, continuationTitlesMatch
 } from './core.js';
 import { makeZip, makePdf, blobBytes } from './archive.js';
+import { loadImages, addJpegData } from './images.js';
 import { beautifyMarkdown, buildIntelligenceReport, buildEditorialPrompt, buildAgentHandoff, detectInputType } from './beautify.js';
 
 const $ = id => document.getElementById(id);
@@ -51,7 +52,7 @@ window.addEventListener('message', event => {
   if (event.data.type === 'chatvault:browser-extract-result') relayBrowserResult(event.data);
   if (event.data.type === 'chatvault:browser-extract-started' &&
       state.browserResolver && event.data.token === state.browserResolver.token) {
-    setStatus('Opening the ChatGPT page in this tab. ChatVault will return automatically after extraction…');
+    setStatus('Opening the conversation in this tab. ChatVault will return automatically after extraction…');
     window.location.assign(state.browserResolver.targetUrl);
   }
 });
@@ -234,13 +235,13 @@ function startBrowserExtraction() {
     target = new URL(raw);
     if (target.protocol !== 'https:' || target.username || target.password ||
         (target.port && target.port !== '443')) {
-      throw new Error('Use a public HTTPS share URL without credentials or a custom port.');
+      throw new Error('Use an HTTPS conversation URL without credentials or a custom port.');
     }
     platform = platformForHost(target.hostname);
     const shareId = target.pathname.split('/').filter(Boolean).pop() || '';
-    if (!platform || !platform.share.test(target.pathname) ||
-        !/^[A-Za-z0-9_-]{4,256}$/.test(shareId)) {
-      throw new Error('That is not a supported public share URL. Check the link and try again.');
+    if (!platform || !(devinSessionId(target) || (platform.share.test(target.pathname) &&
+        /^[A-Za-z0-9_-]{4,256}$/.test(shareId)))) {
+      throw new Error('Use a supported public share URL or a Devin session link from your signed-in browser.');
     }
   } catch (error) {
     setStatus(error.message || 'Invalid share URL.', true);
@@ -425,7 +426,7 @@ function loadConversation(conv, { save = true } = {}) {
     role.textContent = roleLabel(message.role);
     const snippet = document.createElement('div');
     snippet.className = 'snippet';
-    snippet.textContent = messageToText(message);
+    snippet.textContent = replaceImages(messageToText(message), ({ alt }) => '[Image: ' + alt + ']');
     row.append(role, snippet);
     return row;
   }));
@@ -439,29 +440,58 @@ async function exportAs(format) {
   if (!state.conversation) { setStatus('Extract a conversation first.', true); return; }
   const conv = state.conversation;
   const base = slugify(conv.title);
+  let printWindow = null;
   try {
     setStatus(`Building ${format}…`);
-    const md = renderMarkdown(conv);
-    if (format === 'md') return downloadBlob(new Blob([md], { type: 'text/markdown;charset=utf-8' }), base + '.md');
-    if (format === 'html') return downloadBlob(new Blob([renderHtml(conv)], { type: 'text/html;charset=utf-8' }), base + '.html');
+    if (format === 'md') return downloadBlob(new Blob([renderMarkdown(conv)], { type: 'text/markdown;charset=utf-8' }), base + '.md');
     if (format === 'json') return downloadBlob(new Blob([JSON.stringify(conv, null, 2)], { type: 'application/json' }), base + '.json');
-    if (format === 'pdf') return downloadBlob(makePdf(conv), base + '.pdf');
-    if (format === 'print') return openPrintWindow(renderHtml(conv, { print: true }));
-    if (format === 'zip') {
-      const [pdf, html, json] = await Promise.all([
-        blobBytes(makePdf(conv)),
-        blobBytes(new Blob([renderHtml(conv)], { type: 'text/html' })),
-        blobBytes(new Blob([JSON.stringify(conv, null, 2)], { type: 'application/json' }))
-      ]);
-      return downloadBlob(await makeZip([
-        { name: base + '.md', data: md },
-        { name: base + '.pdf', data: pdf },
-        { name: base + '.html', data: html },
-        { name: base + '.json', data: json }
-      ]), base + '.zip');
+    if (format === 'print') {
+      printWindow = window.open('', '_blank');
+      if (!printWindow) throw new Error('Popup blocked. Allow popups for this site and try again.');
     }
-    setStatus(`✓ ${format.toUpperCase()} saved. Check your downloads.`);
+
+    // Embedded image data survives the same-tab handoff. Remote URLs may
+    // require authentication on the provider, so report unavailable images.
+    const urls = collectImageUrls(conv);
+    const { images } = await loadImages(urls.filter(url => /^(data:image\/|https?:)/i.test(url)),
+      (i, count) => setStatus(`Loading image ${i} of ${count}…`));
+    const unavailable = urls.length - images.size;
+    const note = unavailable ? ` ${unavailable} image(s) unavailable; try exporting from the provider directly.` : '';
+    if (format === 'images') {
+      if (!images.size) throw new Error('No downloadable images in this archive.' + note);
+      const unique = [...new Map([...images.values()].map(image => [image.dataUrl, image])).values()];
+      downloadBlob(makeZip(unique.map((image, i) => ({
+        name: `image-${String(i + 1).padStart(3, '0')}.${image.ext}`, data: image.bytes
+      }))), base + '-images.zip');
+    } else if (format === 'html') {
+      downloadBlob(new Blob([renderHtml(conv, { images })], { type: 'text/html;charset=utf-8' }), base + '.html');
+    } else if (format === 'print') {
+      openPrintWindow(renderHtml(conv, { print: true, images }), printWindow);
+      printWindow = null;
+    } else {
+      await addJpegData(images);
+      const pdf = makePdf(conv, { images });
+      if (format === 'pdf') downloadBlob(pdf, base + '.pdf');
+      if (format === 'zip') {
+        const imagePaths = new Map();
+        const imageFiles = [...images].map(([url, image], i) => {
+          const name = `images/image-${String(i + 1).padStart(3, '0')}.${image.ext}`;
+          imagePaths.set(url, name);
+          return { name, data: image.bytes };
+        });
+        downloadBlob(makeZip([
+          { name: base + '.md', data: renderMarkdown(conv, { imagePaths }) },
+          { name: base + '.pdf', data: await blobBytes(pdf) },
+          { name: base + '.html', data: renderHtml(conv, { images }) },
+          { name: base + '.json', data: JSON.stringify(conv, null, 2) },
+          ...imageFiles
+        ]), base + '.zip');
+      }
+    }
+    const pdfMissing = (format === 'pdf' || format === 'zip') ? [...images.values()].filter(image => !image.jpeg).length : 0;
+    setStatus(`✓ ${format.toUpperCase()} saved.` + note + (pdfMissing ? ` ${pdfMissing} image(s) could not be embedded in the PDF.` : ''));
   } catch (error) {
+    if (printWindow) printWindow.close();
     setStatus('Export failed: ' + (error.message || error), true);
   }
 }
@@ -524,7 +554,7 @@ $('archive-list').addEventListener('click', event => {
     role.textContent = roleLabel(message.role);
     const snippet = document.createElement('div');
     snippet.className = 'snippet';
-    snippet.textContent = messageToText(message);
+    snippet.textContent = replaceImages(messageToText(message), ({ alt }) => '[Image: ' + alt + ']');
     row.append(role, snippet);
     return row;
   }));

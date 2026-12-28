@@ -74,15 +74,15 @@
             <div class="panel import-panel">
               <div class="panel-topline"><span class="panel-kicker">NEW ARCHIVE</span><span class="secure-mark">⌁ SECURE INPUT</span></div>
               <div class="tabs" role="tablist" aria-label="Import method">
-                <button class="tab active" data-mode="url" role="tab" aria-selected="true" aria-controls="panel-url" id="tab-url" type="button"><span>↗</span> Share URL</button>
+                <button class="tab active" data-mode="url" role="tab" aria-selected="true" aria-controls="panel-url" id="tab-url" type="button"><span>↗</span> Conversation URL</button>
                 <button class="tab" data-mode="json" role="tab" aria-selected="false" aria-controls="panel-json" id="tab-json" type="button"><span>{ }</span> JSON file</button>
                 <button class="tab" data-mode="text" role="tab" aria-selected="false" aria-controls="panel-text" id="tab-text" type="button"><span>≡</span> Transcript</button>
               </div>
 
               <div class="mode-panel" id="panel-url" role="tabpanel" aria-labelledby="tab-url">
-                <label for="url-input">Public conversation link</label>
+                <label for="url-input">Conversation link</label>
                 <div class="input-shell"><span class="input-prefix">↗</span><input id="url-input" type="url" placeholder="https://chatgpt.com/share/..." autocomplete="off" spellcheck="false"></div>
-                <p class="hint">Paste a public share link. Browser extraction opens a temporary provider tab and closes it automatically when the conversation returns.</p>
+                <p class="hint">Paste a public share link or a Devin session URL. The installed userscript reads the conversation in your signed-in browser and returns it to ChatVault in the same tab.</p>
               </div>
               <div class="mode-panel hidden" id="panel-json" role="tabpanel" aria-labelledby="tab-json">
                 <label for="json-input">Conversation JSON</label>
@@ -138,6 +138,7 @@
               <button data-export="print" class="export-btn" type="button"><span class="export-symbol">▧</span><strong>Print-perfect</strong><small>PDF · browser dialog</small><b>↗</b></button>
               <button data-export="html" class="export-btn" type="button"><span class="export-symbol">⌘</span><strong>HTML archive</strong><small>.html · standalone page</small><b>↓</b></button>
               <button data-export="json" class="export-btn" type="button"><span class="export-symbol">{ }</span><strong>Raw data</strong><small>.json · normalized source</small><b>↓</b></button>
+              <button data-export="images" class="export-btn" type="button"><span class="export-symbol">▧</span><strong>Images only</strong><small>.zip · pictures only</small><b>↓</b></button>
               <button data-export="zip" class="export-btn featured" type="button"><span class="export-symbol">▣</span><strong>Everything ZIP</strong><small>.zip · all formats together</small><b>↓</b></button>
             </div>
           </div>
@@ -186,6 +187,7 @@
             <div class="platform"><span class="platform-glyph">◆</span><strong>DeepSeek</strong><small>DOM extraction</small></div>
             <div class="platform"><span class="platform-glyph">◈</span><strong>Perplexity</strong><small>DOM extraction</small></div>
             <div class="platform"><span class="platform-glyph">▣</span><strong>Copilot</strong><small>DOM extraction</small></div>
+            <div class="platform"><span class="platform-glyph">◇</span><strong>Devin</strong><small>Signed-in session export</small></div>
             <div class="platform platform-generic"><span class="platform-glyph">＋</span><strong>More platforms</strong><small>Generic fallback</small></div>
           </div>
         </section>
